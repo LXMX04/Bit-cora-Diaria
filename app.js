@@ -4,6 +4,17 @@
   /* ============ Storage ============ */
   const STORAGE_KEY = 'bitacora_v1';
 
+  const BOOK_STATUSES = [
+    { id: 'quiero_leer', label: 'Quiero leer' },
+    { id: 'leyendo', label: 'Leyendo' },
+    { id: 'leido', label: 'Leído' },
+    { id: 'abandonado', label: 'Abandonado' }
+  ];
+  function bookStatusLabel(id) {
+    const s = BOOK_STATUSES.find((x) => x.id === id);
+    return s ? s.label : BOOK_STATUSES[0].label;
+  }
+
   function defaultSettings() {
     return {
       reminderEnabled: false,
@@ -68,7 +79,8 @@
       onboardingDismissed: false,
       reflectionTagsEnabled: true,
       surpriseMeEnabled: true,
-      wrappedDeltasEnabled: true
+      wrappedDeltasEnabled: true,
+      books: []
     };
   }
 
@@ -111,6 +123,14 @@
       if (!Array.isArray(parsed.settings.exercises)) {
         parsed.settings.exercises = [];
       }
+      if (!Array.isArray(parsed.settings.books)) {
+        parsed.settings.books = [];
+      }
+      parsed.settings.books.forEach((b) => {
+        if (typeof b.status !== 'string' || !BOOK_STATUSES.some((s) => s.id === b.status)) b.status = 'quiero_leer';
+        if (typeof b.rating !== 'number' || b.rating < 0 || b.rating > 5) b.rating = 0;
+        if (typeof b.author !== 'string') b.author = '';
+      });
       if (!Array.isArray(parsed.settings.purchaseCategories) || parsed.settings.purchaseCategories.length === 0) {
         parsed.settings.purchaseCategories = defaultSettings().purchaseCategories;
       }
@@ -982,6 +1002,7 @@
     setAccordionBadge('monthlyTasksBadge', store.settings.monthlyTasks.length);
     setAccordionBadge('badHabitsBadge', store.settings.badHabits.length);
     setAccordionBadge('goalsBadge', store.settings.goals.length);
+    setAccordionBadge('booksBadge', store.settings.books.length);
     setAccordionDot('supplementsDot', supplementsEnabled());
     setAccordionDot('consumoDot', consumoEnabled());
     setAccordionDot('aguaDot', aguaEnabled());
@@ -2055,6 +2076,41 @@
     currentDate = startOfDay(new Date(y, m - 1, d));
     switchTab('hoy');
     renderAll();
+  });
+
+  /* ---- Biblioteca (vista de Stats) ---- */
+  const booksStatsCard = document.getElementById('booksStatsCard');
+  const bookFilterChips = document.getElementById('bookFilterChips');
+  const bookBrowseList = document.getElementById('bookBrowseList');
+  let bookFilterStatus = 'all';
+
+  function renderBooksStats() {
+    const books = store.settings.books;
+    booksStatsCard.hidden = books.length === 0;
+    if (books.length === 0) return;
+    const counts = { all: books.length };
+    BOOK_STATUSES.forEach((s) => { counts[s.id] = books.filter((b) => b.status === s.id).length; });
+    const chips = [{ id: 'all', label: 'Todos' }, ...BOOK_STATUSES];
+    bookFilterChips.innerHTML = chips.map((c) =>
+      `<button type="button" class="filter-chip" data-book-filter="${c.id}" aria-pressed="${bookFilterStatus === c.id}">${escapeHtml(c.label)} · ${counts[c.id] || 0}</button>`
+    ).join('');
+    const filtered = bookFilterStatus === 'all' ? books : books.filter((b) => b.status === bookFilterStatus);
+    bookBrowseList.innerHTML = filtered.length ? filtered.map((b) => `
+      <li class="book-browse-item">
+        <span class="book-browse-main">
+          <span class="book-browse-title">${escapeHtml(b.title)}</span>
+          ${b.author ? `<span class="book-browse-author">${escapeHtml(b.author)}</span>` : ''}
+        </span>
+        <span class="book-browse-status book-status-${b.status}">${escapeHtml(bookStatusLabel(b.status))}</span>
+        ${b.rating > 0 ? `<span class="book-browse-rating">${'★'.repeat(b.rating)}${'☆'.repeat(5 - b.rating)}</span>` : ''}
+      </li>`).join('') : '<li class="task-empty-hint">Sin libros en este filtro.</li>';
+  }
+
+  bookFilterChips.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-book-filter]');
+    if (!btn) return;
+    bookFilterStatus = btn.dataset.bookFilter;
+    renderBooksStats();
   });
 
   const gratitudCard = document.getElementById('gratitudCard');
@@ -5387,6 +5443,7 @@
     renderReflectionTagsStrip();
     surpriseMeBtn.hidden = !surpriseMeEnabled();
     if (!surpriseMeEnabled()) surpriseMeResult.hidden = true;
+    renderBooksStats();
 
     // Weekly tasks bars
     const weekKeys = new Set();
@@ -6465,6 +6522,108 @@
     saveStore();
     if (activeTab === 'stats') renderStats();
   });
+
+  /* ---- Libros ---- */
+  const bookManageList = document.getElementById('bookManageList');
+  const newBookTitleInput = document.getElementById('newBookTitleInput');
+  const newBookAuthorInput = document.getElementById('newBookAuthorInput');
+  const addBookBtn = document.getElementById('addBookBtn');
+
+  function renderBookManageList() {
+    const books = store.settings.books;
+    bookManageList.innerHTML = books.length ? books.map((b) => {
+      const statusOptions = BOOK_STATUSES.map((s) =>
+        `<option value="${s.id}"${s.id === b.status ? ' selected' : ''}>${escapeHtml(s.label)}</option>`
+      ).join('');
+      const ratingRow = b.status === 'leido' ? `
+        <div class="book-manage-row3">
+          <div class="book-rating" data-rating-book="${b.id}">
+            ${[1, 2, 3, 4, 5].map((n) =>
+              `<button type="button" class="book-rating-star${(b.rating || 0) >= n ? ' is-active' : ''}" data-rating-value="${n}" aria-label="Puntuar ${escapeHtml(b.title)} con ${n} ${n === 1 ? 'estrella' : 'estrellas'}">★</button>`
+            ).join('')}
+          </div>
+        </div>` : '';
+      return `
+      <li class="task-manage-item book-manage-item" data-task-id="${b.id}">
+        <div class="book-manage-row1">
+          <span class="task-manage-label">${escapeHtml(b.title)}</span>
+          <button type="button" class="task-remove-btn" data-remove-task="${b.id}" aria-label="Eliminar ${escapeHtml(b.title)}">×</button>
+        </div>
+        <div class="book-manage-row2">
+          <input type="text" class="task-add-input book-author-input" data-author-book="${b.id}" value="${escapeHtml(b.author || '')}" placeholder="Autor" maxlength="60" aria-label="Autor de ${escapeHtml(b.title)}" />
+          <select class="book-status-select" data-status-book="${b.id}" aria-label="Estado de ${escapeHtml(b.title)}">${statusOptions}</select>
+        </div>
+        ${ratingRow}
+      </li>`;
+    }).join('') : '<li class="task-empty-hint">No tienes libros todavía.</li>';
+  }
+
+  function addBook() {
+    const title = newBookTitleInput.value.trim();
+    if (!title) return;
+    const author = newBookAuthorInput.value.trim();
+    store.settings.books.push({ id: generateTaskId(), title, author, status: 'quiero_leer', rating: 0 });
+    saveStore();
+    newBookTitleInput.value = '';
+    newBookAuthorInput.value = '';
+    newBookTitleInput.focus();
+    renderBookManageList();
+    if (activeTab === 'stats') renderStats();
+  }
+  addBookBtn.addEventListener('click', addBook);
+  newBookTitleInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); newBookAuthorInput.focus(); }
+  });
+  newBookAuthorInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') addBook();
+  });
+
+  bookManageList.addEventListener('click', (e) => {
+    const removeBtn = e.target.closest('[data-remove-task]');
+    if (removeBtn) {
+      const id = removeBtn.dataset.removeTask;
+      const book = store.settings.books.find((b) => b.id === id);
+      deleteWithUndo(store.settings.books, id, book ? book.title : 'Libro', () => {
+        renderBookManageList();
+        if (activeTab === 'stats') renderStats();
+      });
+      return;
+    }
+    const starBtn = e.target.closest('[data-rating-value]');
+    if (starBtn) {
+      const container = starBtn.closest('[data-rating-book]');
+      const book = store.settings.books.find((b) => b.id === container.dataset.ratingBook);
+      if (!book) return;
+      const value = parseInt(starBtn.dataset.ratingValue, 10);
+      book.rating = book.rating === value ? 0 : value;
+      saveStore();
+      renderBookManageList();
+      if (activeTab === 'stats') renderStats();
+    }
+  });
+
+  // Author is free text typed live — update the data silently, without re-rendering
+  // the list, so a re-render doesn't yank focus out of the input mid-keystroke.
+  bookManageList.addEventListener('input', (e) => {
+    const authorInput = e.target.closest('[data-author-book]');
+    if (!authorInput) return;
+    const book = store.settings.books.find((b) => b.id === authorInput.dataset.authorBook);
+    if (book) { book.author = authorInput.value; saveStore(); }
+  });
+
+  bookManageList.addEventListener('change', (e) => {
+    const statusSelect = e.target.closest('[data-status-book]');
+    if (!statusSelect) return;
+    const book = store.settings.books.find((b) => b.id === statusSelect.dataset.statusBook);
+    if (!book) return;
+    book.status = statusSelect.value;
+    if (book.status !== 'leido') book.rating = 0;
+    saveStore();
+    renderBookManageList();
+    if (activeTab === 'stats') renderStats();
+  });
+
+  renderBookManageList();
 
   addDailyTaskBtn.addEventListener('click', addDailyTask);
   newDailyTaskInput.addEventListener('keydown', (e) => {
