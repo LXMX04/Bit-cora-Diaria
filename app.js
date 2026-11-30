@@ -80,7 +80,10 @@
       reflectionTagsEnabled: true,
       surpriseMeEnabled: true,
       wrappedDeltasEnabled: true,
-      books: []
+      books: [],
+      pinEnabled: false,
+      pinHash: null,
+      pinSalt: null
     };
   }
 
@@ -131,6 +134,13 @@
         if (typeof b.rating !== 'number' || b.rating < 0 || b.rating > 5) b.rating = 0;
         if (typeof b.author !== 'string') b.author = '';
       });
+      if (typeof parsed.settings.pinEnabled !== 'boolean') parsed.settings.pinEnabled = false;
+      if (typeof parsed.settings.pinHash !== 'string') parsed.settings.pinHash = null;
+      if (typeof parsed.settings.pinSalt !== 'string') parsed.settings.pinSalt = null;
+      // A PIN marked enabled with no actual hash would lock the user out with no way
+      // in (every PIN attempt fails verifyPin's own null-guard) — treat that state as
+      // not enabled rather than as an unbreakable lock.
+      if (!parsed.settings.pinHash || !parsed.settings.pinSalt) parsed.settings.pinEnabled = false;
       if (!Array.isArray(parsed.settings.purchaseCategories) || parsed.settings.purchaseCategories.length === 0) {
         parsed.settings.purchaseCategories = defaultSettings().purchaseCategories;
       }
@@ -359,6 +369,123 @@
   }
 
   const store = loadStore();
+
+  /* ============ Bloqueo con PIN ============ */
+  // The PIN only gates the lock screen — it does not encrypt store.entries. Someone
+  // with devtools or raw filesystem access to localStorage still reads everything in
+  // plain text; this just stops a casual look at an unlocked phone.
+  const PIN_LENGTH = 4;
+
+  async function sha256Hex(text) {
+    const enc = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', enc);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function randomHex(byteLength) {
+    const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function setPin(pin) {
+    const salt = randomHex(16);
+    const hash = await sha256Hex(salt + pin);
+    store.settings.pinSalt = salt;
+    store.settings.pinHash = hash;
+    store.settings.pinEnabled = true;
+    saveStore();
+  }
+
+  function clearPin() {
+    store.settings.pinEnabled = false;
+    store.settings.pinHash = null;
+    store.settings.pinSalt = null;
+    saveStore();
+  }
+
+  async function verifyPin(pin) {
+    if (!store.settings.pinHash || !store.settings.pinSalt) return false;
+    const hash = await sha256Hex(store.settings.pinSalt + pin);
+    return hash === store.settings.pinHash;
+  }
+
+  const lockOverlay = document.getElementById('lockOverlay');
+  const lockCard = lockOverlay.querySelector('.lock-card');
+  const lockDotsEl = document.getElementById('lockDots');
+  const lockErrorEl = document.getElementById('lockError');
+  const lockKeypad = document.getElementById('lockKeypad');
+  const lockBackBtn = document.getElementById('lockBackBtn');
+  const lockForgotBtn = document.getElementById('lockForgotBtn');
+  let lockEntered = '';
+  let lockBusy = false;
+
+  function renderLockDots() {
+    lockDotsEl.innerHTML = Array.from({ length: PIN_LENGTH }, (_, i) =>
+      `<span class="lock-dot${i < lockEntered.length ? ' is-filled' : ''}"></span>`
+    ).join('');
+  }
+
+  function showLock() {
+    lockEntered = '';
+    lockErrorEl.hidden = true;
+    renderLockDots();
+    lockOverlay.hidden = false;
+  }
+
+  function hideLock() {
+    lockOverlay.hidden = true;
+  }
+
+  async function submitLockPin() {
+    lockBusy = true;
+    const ok = await verifyPin(lockEntered);
+    lockBusy = false;
+    if (ok) { hideLock(); return; }
+    lockErrorEl.hidden = false;
+    lockCard.classList.remove('lock-shake');
+    void lockCard.offsetWidth; // restart the shake animation on repeated wrong attempts
+    lockCard.classList.add('lock-shake');
+    lockEntered = '';
+    renderLockDots();
+  }
+
+  function pressLockDigit(d) {
+    if (lockBusy || lockEntered.length >= PIN_LENGTH) return;
+    lockEntered += d;
+    renderLockDots();
+    if (lockEntered.length === PIN_LENGTH) submitLockPin();
+  }
+  function pressLockBackspace() {
+    if (lockBusy) return;
+    lockEntered = lockEntered.slice(0, -1);
+    lockErrorEl.hidden = true;
+    renderLockDots();
+  }
+
+  lockKeypad.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-lock-digit]');
+    if (btn) pressLockDigit(btn.dataset.lockDigit);
+  });
+  lockBackBtn.addEventListener('click', pressLockBackspace);
+  document.addEventListener('keydown', (e) => {
+    if (lockOverlay.hidden) return;
+    if (/^[0-9]$/.test(e.key)) pressLockDigit(e.key);
+    else if (e.key === 'Backspace') pressLockBackspace();
+  });
+  lockForgotBtn.addEventListener('click', () => {
+    if (!confirm('Si no recuerdas el PIN, la única salida es borrar todos los datos de este dispositivo (no se puede deshacer). ¿Borrar y empezar de cero?')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    location.reload();
+  });
+
+  if (store.settings.pinEnabled) showLock();
+
+  // Re-arm the lock the moment the app is backgrounded (not just on reload), so
+  // switching apps and coming back demands the PIN again instead of leaving the
+  // unlocked session open indefinitely.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && store.settings.pinEnabled) showLock();
+  });
 
   function emptyEntry() {
     return {
@@ -1003,6 +1130,7 @@
     setAccordionBadge('badHabitsBadge', store.settings.badHabits.length);
     setAccordionBadge('goalsBadge', store.settings.goals.length);
     setAccordionBadge('booksBadge', store.settings.books.length);
+    setAccordionDot('pinDot', !!store.settings.pinEnabled);
     setAccordionDot('supplementsDot', supplementsEnabled());
     setAccordionDot('consumoDot', consumoEnabled());
     setAccordionDot('aguaDot', aguaEnabled());
@@ -6624,6 +6752,77 @@
   });
 
   renderBookManageList();
+
+  /* ---- Ajustes: bloqueo con PIN ---- */
+  const pinEnabledToggle = document.getElementById('pinEnabledToggle');
+  const pinSetupGroup = document.getElementById('pinSetupGroup');
+  const pinChangeGroup = document.getElementById('pinChangeGroup');
+  const pinNewInput = document.getElementById('pinNewInput');
+  const pinConfirmInput = document.getElementById('pinConfirmInput');
+  const pinSetupError = document.getElementById('pinSetupError');
+  const pinSaveBtn = document.getElementById('pinSaveBtn');
+  const pinCancelBtn = document.getElementById('pinCancelBtn');
+  const pinChangeBtn = document.getElementById('pinChangeBtn');
+  // Whether the set/change-PIN form is open — separate from store.settings.pinEnabled
+  // (the actually-committed state) so toggling the switch on doesn't flip the real
+  // setting until a valid matching PIN is actually saved.
+  let pinFormOpen = false;
+
+  function refreshPinUI() {
+    const enabled = store.settings.pinEnabled;
+    pinEnabledToggle.checked = enabled || pinFormOpen;
+    pinChangeGroup.hidden = !enabled || pinFormOpen;
+    pinSetupGroup.hidden = !pinFormOpen;
+    pinSetupError.hidden = true;
+    pinNewInput.value = '';
+    pinConfirmInput.value = '';
+  }
+
+  pinEnabledToggle.addEventListener('change', () => {
+    if (pinEnabledToggle.checked) {
+      pinFormOpen = true;
+      refreshPinUI();
+      pinNewInput.focus();
+    } else {
+      clearPin();
+      pinFormOpen = false;
+      refreshPinUI();
+      updateAccordionBadges();
+    }
+  });
+
+  pinChangeBtn.addEventListener('click', () => {
+    pinFormOpen = true;
+    refreshPinUI();
+    pinNewInput.focus();
+  });
+
+  pinCancelBtn.addEventListener('click', () => {
+    pinFormOpen = false;
+    refreshPinUI();
+  });
+
+  pinSaveBtn.addEventListener('click', async () => {
+    const a = pinNewInput.value.trim();
+    const b = pinConfirmInput.value.trim();
+    if (!/^\d{4}$/.test(a)) {
+      pinSetupError.hidden = false;
+      pinSetupError.textContent = 'El PIN debe tener 4 dígitos.';
+      return;
+    }
+    if (a !== b) {
+      pinSetupError.hidden = false;
+      pinSetupError.textContent = 'Los dos PIN no coinciden.';
+      return;
+    }
+    await setPin(a);
+    pinFormOpen = false;
+    refreshPinUI();
+    updateAccordionBadges();
+    showSettingsToast('PIN activado');
+  });
+
+  refreshPinUI();
 
   addDailyTaskBtn.addEventListener('click', addDailyTask);
   newDailyTaskInput.addEventListener('keydown', (e) => {
