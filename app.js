@@ -83,7 +83,9 @@
       books: [],
       pinEnabled: false,
       pinHash: null,
-      pinSalt: null
+      pinSalt: null,
+      biometricEnabled: false,
+      biometricCredentialId: null
     };
   }
 
@@ -141,6 +143,13 @@
       // in (every PIN attempt fails verifyPin's own null-guard) — treat that state as
       // not enabled rather than as an unbreakable lock.
       if (!parsed.settings.pinHash || !parsed.settings.pinSalt) parsed.settings.pinEnabled = false;
+      if (typeof parsed.settings.biometricEnabled !== 'boolean') parsed.settings.biometricEnabled = false;
+      if (typeof parsed.settings.biometricCredentialId !== 'string') parsed.settings.biometricCredentialId = null;
+      // Biometric unlock is a shortcut on top of the PIN, never a replacement for it
+      // (there's no server to fall back on if the platform credential ever stops
+      // resolving — a changed fingerprint enrollment, a browser data clear, etc.), so
+      // it can't be the only thing standing between the lock screen and the data.
+      if (!parsed.settings.pinEnabled || !parsed.settings.biometricCredentialId) parsed.settings.biometricEnabled = false;
       if (!Array.isArray(parsed.settings.purchaseCategories) || parsed.settings.purchaseCategories.length === 0) {
         parsed.settings.purchaseCategories = defaultSettings().purchaseCategories;
       }
@@ -409,8 +418,82 @@
     return hash === store.settings.pinHash;
   }
 
+  // Face ID / huella via WebAuthn's platform authenticator. There's no server here to
+  // hold the public key and verify the signed assertion the normal FIDO2 way — instead
+  // a resolved navigator.credentials.get() IS the proof: the private key lives in the
+  // device's secure hardware and never leaves it, the browser itself only resolves the
+  // promise after the OS confirms the live biometric match, and allowCredentials below
+  // pins the attempt to the exact credential created for this one device/browser. A
+  // mismatch, a cancelled prompt, or no enrolled biometric all reject instead of
+  // resolving, so this is a real device-bound gate, not a cosmetic one — it just isn't
+  // the full challenge/signature verification a backend would normally do.
+  async function biometricPlatformAvailable() {
+    if (!window.PublicKeyCredential || !PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) return false;
+    try { return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); }
+    catch (e) { return false; }
+  }
+
+  function bufToBase64(buf) {
+    let binary = '';
+    new Uint8Array(buf).forEach((b) => { binary += String.fromCharCode(b); });
+    return btoa(binary);
+  }
+  function base64ToBuf(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  async function registerBiometricCredential() {
+    const credential = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'Bitácora Diaria' },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'bitacora-local', displayName: 'Bitácora Diaria' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required' },
+        timeout: 60000,
+        attestation: 'none'
+      }
+    });
+    if (!credential) throw new Error('No se pudo crear la credencial biométrica.');
+    store.settings.biometricCredentialId = bufToBase64(credential.rawId);
+    store.settings.biometricEnabled = true;
+    saveStore();
+  }
+
+  function disableBiometric() {
+    store.settings.biometricEnabled = false;
+    store.settings.biometricCredentialId = null;
+    saveStore();
+  }
+
+  async function attemptBiometricUnlock() {
+    if (!store.settings.biometricEnabled || !store.settings.biometricCredentialId) return false;
+    try {
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ id: base64ToBuf(store.settings.biometricCredentialId), type: 'public-key' }],
+          userVerification: 'required',
+          timeout: 60000
+        }
+      });
+      return !!assertion;
+    } catch (e) {
+      return false;
+    }
+  }
+
   const lockOverlay = document.getElementById('lockOverlay');
   const lockCard = lockOverlay.querySelector('.lock-card');
+  const lockBiometricView = document.getElementById('lockBiometricView');
+  const lockPinView = document.getElementById('lockPinView');
+  const lockBiometricBtn = document.getElementById('lockBiometricBtn');
+  const lockBiometricHint = document.getElementById('lockBiometricHint');
+  const lockUsePinBtn = document.getElementById('lockUsePinBtn');
+  const lockUseBiometricBtn = document.getElementById('lockUseBiometricBtn');
   const lockDotsEl = document.getElementById('lockDots');
   const lockErrorEl = document.getElementById('lockError');
   const lockKeypad = document.getElementById('lockKeypad');
@@ -425,16 +508,40 @@
     ).join('');
   }
 
+  function showLockPinView() {
+    lockBiometricView.hidden = true;
+    lockPinView.hidden = false;
+    lockUseBiometricBtn.hidden = !store.settings.biometricEnabled;
+  }
+  function showLockBiometricView() {
+    lockBiometricHint.textContent = 'Toca para desbloquear';
+    lockBiometricView.hidden = false;
+    lockPinView.hidden = true;
+  }
+
   function showLock() {
     lockEntered = '';
     lockErrorEl.hidden = true;
     renderLockDots();
+    if (store.settings.biometricEnabled) showLockBiometricView();
+    else showLockPinView();
     lockOverlay.hidden = false;
   }
 
   function hideLock() {
     lockOverlay.hidden = true;
   }
+
+  lockBiometricBtn.addEventListener('click', async () => {
+    lockBiometricBtn.disabled = true;
+    lockBiometricHint.textContent = 'Comprobando…';
+    const ok = await attemptBiometricUnlock();
+    lockBiometricBtn.disabled = false;
+    if (ok) { hideLock(); return; }
+    lockBiometricHint.textContent = 'No se ha podido verificar. Inténtalo de nuevo o usa el PIN.';
+  });
+  lockUsePinBtn.addEventListener('click', showLockPinView);
+  lockUseBiometricBtn.addEventListener('click', showLockBiometricView);
 
   async function submitLockPin() {
     lockBusy = true;
@@ -6767,6 +6874,12 @@
   // (the actually-committed state) so toggling the switch on doesn't flip the real
   // setting until a valid matching PIN is actually saved.
   let pinFormOpen = false;
+  const biometricRow = document.getElementById('biometricRow');
+  const biometricToggle = document.getElementById('biometricToggle');
+  const biometricError = document.getElementById('biometricError');
+  // Populated once, asynchronously, right below — refreshPinUI() just reads it so the
+  // row can show/hide synchronously every time any PIN action re-renders the card.
+  let biometricAvailableCache = false;
 
   function refreshPinUI() {
     const enabled = store.settings.pinEnabled;
@@ -6776,6 +6889,9 @@
     pinSetupError.hidden = true;
     pinNewInput.value = '';
     pinConfirmInput.value = '';
+    biometricRow.hidden = !(enabled && biometricAvailableCache) || pinFormOpen;
+    biometricToggle.checked = store.settings.biometricEnabled;
+    biometricError.hidden = true;
   }
 
   pinEnabledToggle.addEventListener('change', () => {
@@ -6785,10 +6901,30 @@
       pinNewInput.focus();
     } else {
       clearPin();
+      disableBiometric();
       pinFormOpen = false;
       refreshPinUI();
       updateAccordionBadges();
     }
+  });
+
+  biometricToggle.addEventListener('change', async () => {
+    biometricError.hidden = true;
+    if (biometricToggle.checked) {
+      biometricToggle.disabled = true;
+      try {
+        await registerBiometricCredential();
+        showSettingsToast('Desbloqueo biométrico activado');
+      } catch (e) {
+        biometricError.hidden = false;
+        biometricError.textContent = 'No se ha podido activar. Revisa que tengas Face ID/huella configurado en el dispositivo.';
+        biometricToggle.checked = false;
+      }
+      biometricToggle.disabled = false;
+    } else {
+      disableBiometric();
+    }
+    updateAccordionBadges();
   });
 
   pinChangeBtn.addEventListener('click', () => {
@@ -6823,6 +6959,10 @@
   });
 
   refreshPinUI();
+  biometricPlatformAvailable().then((avail) => {
+    biometricAvailableCache = avail;
+    refreshPinUI();
+  });
 
   addDailyTaskBtn.addEventListener('click', addDailyTask);
   newDailyTaskInput.addEventListener('keydown', (e) => {
