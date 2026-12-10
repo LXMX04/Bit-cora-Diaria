@@ -4,6 +4,17 @@
   /* ============ Storage ============ */
   const STORAGE_KEY = 'bitacora_v1';
 
+  const BOOK_STATUSES = [
+    { id: 'quiero_leer', label: 'Quiero leer' },
+    { id: 'leyendo', label: 'Leyendo' },
+    { id: 'leido', label: 'Leído' },
+    { id: 'abandonado', label: 'Abandonado' }
+  ];
+  function bookStatusLabel(id) {
+    const s = BOOK_STATUSES.find((x) => x.id === id);
+    return s ? s.label : BOOK_STATUSES[0].label;
+  }
+
   function defaultSettings() {
     return {
       reminderEnabled: false,
@@ -65,7 +76,16 @@
       goals: [],
       exercises: [],
       profile: { name: '', sex: '', birthdate: '', height: null, weight: null },
-      onboardingDismissed: false
+      onboardingDismissed: false,
+      reflectionTagsEnabled: true,
+      surpriseMeEnabled: true,
+      wrappedDeltasEnabled: true,
+      books: [],
+      pinEnabled: false,
+      pinHash: null,
+      pinSalt: null,
+      biometricEnabled: false,
+      biometricCredentialId: null
     };
   }
 
@@ -108,6 +128,28 @@
       if (!Array.isArray(parsed.settings.exercises)) {
         parsed.settings.exercises = [];
       }
+      if (!Array.isArray(parsed.settings.books)) {
+        parsed.settings.books = [];
+      }
+      parsed.settings.books.forEach((b) => {
+        if (typeof b.status !== 'string' || !BOOK_STATUSES.some((s) => s.id === b.status)) b.status = 'quiero_leer';
+        if (typeof b.rating !== 'number' || b.rating < 0 || b.rating > 5) b.rating = 0;
+        if (typeof b.author !== 'string') b.author = '';
+      });
+      if (typeof parsed.settings.pinEnabled !== 'boolean') parsed.settings.pinEnabled = false;
+      if (typeof parsed.settings.pinHash !== 'string') parsed.settings.pinHash = null;
+      if (typeof parsed.settings.pinSalt !== 'string') parsed.settings.pinSalt = null;
+      // A PIN marked enabled with no actual hash would lock the user out with no way
+      // in (every PIN attempt fails verifyPin's own null-guard) — treat that state as
+      // not enabled rather than as an unbreakable lock.
+      if (!parsed.settings.pinHash || !parsed.settings.pinSalt) parsed.settings.pinEnabled = false;
+      if (typeof parsed.settings.biometricEnabled !== 'boolean') parsed.settings.biometricEnabled = false;
+      if (typeof parsed.settings.biometricCredentialId !== 'string') parsed.settings.biometricCredentialId = null;
+      // Biometric unlock is a shortcut on top of the PIN, never a replacement for it
+      // (there's no server to fall back on if the platform credential ever stops
+      // resolving — a changed fingerprint enrollment, a browser data clear, etc.), so
+      // it can't be the only thing standing between the lock screen and the data.
+      if (!parsed.settings.pinEnabled || !parsed.settings.biometricCredentialId) parsed.settings.biometricEnabled = false;
       if (!Array.isArray(parsed.settings.purchaseCategories) || parsed.settings.purchaseCategories.length === 0) {
         parsed.settings.purchaseCategories = defaultSettings().purchaseCategories;
       }
@@ -174,6 +216,15 @@
       }
       if (typeof parsed.settings.tracksTeeth !== 'boolean') {
         parsed.settings.tracksTeeth = true;
+      }
+      if (typeof parsed.settings.reflectionTagsEnabled !== 'boolean') {
+        parsed.settings.reflectionTagsEnabled = true;
+      }
+      if (typeof parsed.settings.surpriseMeEnabled !== 'boolean') {
+        parsed.settings.surpriseMeEnabled = true;
+      }
+      if (typeof parsed.settings.wrappedDeltasEnabled !== 'boolean') {
+        parsed.settings.wrappedDeltasEnabled = true;
       }
       if (typeof parsed.settings.tracksSupplements !== 'boolean') {
         parsed.settings.tracksSupplements = false;
@@ -329,6 +380,221 @@
 
   const store = loadStore();
 
+  /* ============ Bloqueo con PIN ============ */
+  // The PIN only gates the lock screen — it does not encrypt store.entries. Someone
+  // with devtools or raw filesystem access to localStorage still reads everything in
+  // plain text; this just stops a casual look at an unlocked phone.
+  const PIN_LENGTH = 4;
+
+  async function sha256Hex(text) {
+    const enc = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', enc);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function randomHex(byteLength) {
+    const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function setPin(pin) {
+    const salt = randomHex(16);
+    const hash = await sha256Hex(salt + pin);
+    store.settings.pinSalt = salt;
+    store.settings.pinHash = hash;
+    store.settings.pinEnabled = true;
+    saveStore();
+  }
+
+  function clearPin() {
+    store.settings.pinEnabled = false;
+    store.settings.pinHash = null;
+    store.settings.pinSalt = null;
+    saveStore();
+  }
+
+  async function verifyPin(pin) {
+    if (!store.settings.pinHash || !store.settings.pinSalt) return false;
+    const hash = await sha256Hex(store.settings.pinSalt + pin);
+    return hash === store.settings.pinHash;
+  }
+
+  // Face ID / huella via WebAuthn's platform authenticator. There's no server here to
+  // hold the public key and verify the signed assertion the normal FIDO2 way — instead
+  // a resolved navigator.credentials.get() IS the proof: the private key lives in the
+  // device's secure hardware and never leaves it, the browser itself only resolves the
+  // promise after the OS confirms the live biometric match, and allowCredentials below
+  // pins the attempt to the exact credential created for this one device/browser. A
+  // mismatch, a cancelled prompt, or no enrolled biometric all reject instead of
+  // resolving, so this is a real device-bound gate, not a cosmetic one — it just isn't
+  // the full challenge/signature verification a backend would normally do.
+  async function biometricPlatformAvailable() {
+    if (!window.PublicKeyCredential || !PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) return false;
+    try { return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); }
+    catch (e) { return false; }
+  }
+
+  function bufToBase64(buf) {
+    let binary = '';
+    new Uint8Array(buf).forEach((b) => { binary += String.fromCharCode(b); });
+    return btoa(binary);
+  }
+  function base64ToBuf(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  async function registerBiometricCredential() {
+    const credential = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'Bitácora Diaria' },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'bitacora-local', displayName: 'Bitácora Diaria' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required' },
+        timeout: 60000,
+        attestation: 'none'
+      }
+    });
+    if (!credential) throw new Error('No se pudo crear la credencial biométrica.');
+    store.settings.biometricCredentialId = bufToBase64(credential.rawId);
+    store.settings.biometricEnabled = true;
+    saveStore();
+  }
+
+  function disableBiometric() {
+    store.settings.biometricEnabled = false;
+    store.settings.biometricCredentialId = null;
+    saveStore();
+  }
+
+  async function attemptBiometricUnlock() {
+    if (!store.settings.biometricEnabled || !store.settings.biometricCredentialId) return false;
+    try {
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ id: base64ToBuf(store.settings.biometricCredentialId), type: 'public-key' }],
+          userVerification: 'required',
+          timeout: 60000
+        }
+      });
+      return !!assertion;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  const lockOverlay = document.getElementById('lockOverlay');
+  const lockCard = lockOverlay.querySelector('.lock-card');
+  const lockBiometricView = document.getElementById('lockBiometricView');
+  const lockPinView = document.getElementById('lockPinView');
+  const lockBiometricBtn = document.getElementById('lockBiometricBtn');
+  const lockBiometricHint = document.getElementById('lockBiometricHint');
+  const lockUsePinBtn = document.getElementById('lockUsePinBtn');
+  const lockUseBiometricBtn = document.getElementById('lockUseBiometricBtn');
+  const lockDotsEl = document.getElementById('lockDots');
+  const lockErrorEl = document.getElementById('lockError');
+  const lockKeypad = document.getElementById('lockKeypad');
+  const lockBackBtn = document.getElementById('lockBackBtn');
+  const lockForgotBtn = document.getElementById('lockForgotBtn');
+  let lockEntered = '';
+  let lockBusy = false;
+
+  function renderLockDots() {
+    lockDotsEl.innerHTML = Array.from({ length: PIN_LENGTH }, (_, i) =>
+      `<span class="lock-dot${i < lockEntered.length ? ' is-filled' : ''}"></span>`
+    ).join('');
+  }
+
+  function showLockPinView() {
+    lockBiometricView.hidden = true;
+    lockPinView.hidden = false;
+    lockUseBiometricBtn.hidden = !store.settings.biometricEnabled;
+  }
+  function showLockBiometricView() {
+    lockBiometricHint.textContent = 'Toca para desbloquear';
+    lockBiometricView.hidden = false;
+    lockPinView.hidden = true;
+  }
+
+  function showLock() {
+    lockEntered = '';
+    lockErrorEl.hidden = true;
+    renderLockDots();
+    if (store.settings.biometricEnabled) showLockBiometricView();
+    else showLockPinView();
+    lockOverlay.hidden = false;
+  }
+
+  function hideLock() {
+    lockOverlay.hidden = true;
+  }
+
+  lockBiometricBtn.addEventListener('click', async () => {
+    lockBiometricBtn.disabled = true;
+    lockBiometricHint.textContent = 'Comprobando…';
+    const ok = await attemptBiometricUnlock();
+    lockBiometricBtn.disabled = false;
+    if (ok) { hideLock(); return; }
+    lockBiometricHint.textContent = 'No se ha podido verificar. Inténtalo de nuevo o usa el PIN.';
+  });
+  lockUsePinBtn.addEventListener('click', showLockPinView);
+  lockUseBiometricBtn.addEventListener('click', showLockBiometricView);
+
+  async function submitLockPin() {
+    lockBusy = true;
+    const ok = await verifyPin(lockEntered);
+    lockBusy = false;
+    if (ok) { hideLock(); return; }
+    lockErrorEl.hidden = false;
+    lockCard.classList.remove('lock-shake');
+    void lockCard.offsetWidth; // restart the shake animation on repeated wrong attempts
+    lockCard.classList.add('lock-shake');
+    lockEntered = '';
+    renderLockDots();
+  }
+
+  function pressLockDigit(d) {
+    if (lockBusy || lockEntered.length >= PIN_LENGTH) return;
+    lockEntered += d;
+    renderLockDots();
+    if (lockEntered.length === PIN_LENGTH) submitLockPin();
+  }
+  function pressLockBackspace() {
+    if (lockBusy) return;
+    lockEntered = lockEntered.slice(0, -1);
+    lockErrorEl.hidden = true;
+    renderLockDots();
+  }
+
+  lockKeypad.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-lock-digit]');
+    if (btn) pressLockDigit(btn.dataset.lockDigit);
+  });
+  lockBackBtn.addEventListener('click', pressLockBackspace);
+  document.addEventListener('keydown', (e) => {
+    if (lockOverlay.hidden) return;
+    if (/^[0-9]$/.test(e.key)) pressLockDigit(e.key);
+    else if (e.key === 'Backspace') pressLockBackspace();
+  });
+  lockForgotBtn.addEventListener('click', () => {
+    if (!confirm('Si no recuerdas el PIN, la única salida es borrar todos los datos de este dispositivo (no se puede deshacer). ¿Borrar y empezar de cero?')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    location.reload();
+  });
+
+  if (store.settings.pinEnabled) showLock();
+
+  // Re-arm the lock the moment the app is backgrounded (not just on reload), so
+  // switching apps and coming back demands the PIN again instead of leaving the
+  // unlocked session open indefinitely.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && store.settings.pinEnabled) showLock();
+  });
+
   function emptyEntry() {
     return {
       exercise: false,
@@ -394,6 +660,18 @@
 
   function teethEnabled() {
     return store.settings.tracksTeeth !== false;
+  }
+
+  function reflectionTagsEnabled() {
+    return store.settings.reflectionTagsEnabled !== false;
+  }
+
+  function surpriseMeEnabled() {
+    return store.settings.surpriseMeEnabled !== false;
+  }
+
+  function wrappedDeltasEnabled() {
+    return store.settings.wrappedDeltasEnabled !== false;
   }
 
   function supplementsEnabled() {
@@ -963,6 +1241,8 @@
     setAccordionBadge('monthlyTasksBadge', store.settings.monthlyTasks.length);
     setAccordionBadge('badHabitsBadge', store.settings.badHabits.length);
     setAccordionBadge('goalsBadge', store.settings.goals.length);
+    setAccordionBadge('booksBadge', store.settings.books.length);
+    setAccordionDot('pinDot', !!store.settings.pinEnabled);
     setAccordionDot('supplementsDot', supplementsEnabled());
     setAccordionDot('consumoDot', consumoEnabled());
     setAccordionDot('aguaDot', aguaEnabled());
@@ -2012,10 +2292,98 @@
   const reflectionSearchCard = document.getElementById('reflectionSearchCard');
   const reflectionSearchInput = document.getElementById('reflectionSearchInput');
   const reflectionSearchResults = document.getElementById('reflectionSearchResults');
+  const reflectionTagsStrip = document.getElementById('reflectionTagsStrip');
+
+  // A "tag" is whatever the user typed as #algo inside a reflection — there's no
+  // separate tag list to maintain, it's just extracted on the fly from the text.
+  // Normalized to NFC so the same tag typed via sources that compose accents
+  // differently (e.g. "é" as one code point vs. "e" + combining accent) is counted
+  // and matched as one tag, not split into visually-identical duplicates.
+  function extractTags(text) {
+    if (!text) return [];
+    const matches = text.normalize('NFC').match(/#[\p{L}0-9_]+/gu) || [];
+    return [...new Set(matches.map((t) => t.toLowerCase()))];
+  }
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function allReflectionTagCounts() {
+    const counts = {};
+    Object.values(store.entries).forEach((entry) => {
+      extractTags(entry.reflection).forEach((tag) => { counts[tag] = (counts[tag] || 0) + 1; });
+    });
+    return Object.keys(counts)
+      .map((tag) => ({ tag, count: counts[tag] }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }
+
+  function renderReflectionTagsStrip() {
+    if (!reflectionTagsEnabled()) { reflectionTagsStrip.hidden = true; reflectionTagsStrip.innerHTML = ''; return; }
+    const tags = allReflectionTagCounts().slice(0, 20);
+    if (tags.length === 0) { reflectionTagsStrip.hidden = true; reflectionTagsStrip.innerHTML = ''; return; }
+    reflectionTagsStrip.hidden = false;
+    reflectionTagsStrip.innerHTML = tags.map((t) =>
+      `<button type="button" class="reflection-tag-chip" data-tag="${escapeHtml(t.tag)}">${escapeHtml(t.tag)} <span class="reflection-tag-chip-count">${t.count}</span></button>`
+    ).join('');
+  }
+
+  // A tag's results are shown oldest-first as a timeline (not the newest-first snippet
+  // list free-text search uses) — the point of revisiting a tag is seeing how it
+  // played out over time, not finding the most recent mention.
+  const TAG_TIMELINE_MAX = 60;
+  function renderReflectionTagTimeline(tagQuery) {
+    // Exact match, not a prefix — allReflectionTagCounts() counts exact tags for the
+    // chip's number, so a prefix match here (e.g. "#via" also pulling in "#viaje")
+    // would show more results than the chip promised.
+    const allMatches = Object.keys(store.entries)
+      .filter((key) => extractTags(store.entries[key].reflection).includes(tagQuery))
+      .sort();
+    if (allMatches.length === 0) {
+      reflectionSearchResults.innerHTML = '<p class="hint-text">Sin resultados para esa etiqueta.</p>';
+      return;
+    }
+    // Keep it bounded like the word-search path below (its own 30-result cap) — a tag
+    // used on hundreds of days would otherwise dump hundreds of full-text entries into
+    // the DOM. Keeps the most recent ones so the visible slice still reads oldest→newest.
+    const truncated = allMatches.length > TAG_TIMELINE_MAX;
+    const matches = truncated ? allMatches.slice(-TAG_TIMELINE_MAX) : allMatches;
+    const highlightRe = new RegExp(`(${escapeRegExp(tagQuery)}[\\p{L}0-9_]*)`, 'giu');
+    let lastYear = null;
+    const rows = matches.map((key) => {
+      const year = key.slice(0, 4);
+      const yearHeading = year !== lastYear ? `<div class="reflection-timeline-year">${year}</div>` : '';
+      lastYear = year;
+      const text = store.entries[key].reflection || '';
+      // A window around the tag (not the full entry) — long reflections tagged often
+      // would otherwise make the timeline unreadable, same reasoning as the word
+      // search's own snippet below, just a wider window since this is meant to give
+      // more context than a keyword match.
+      const idx = text.toLowerCase().indexOf(tagQuery);
+      const start = Math.max(0, idx - 40);
+      const end = Math.min(text.length, idx + tagQuery.length + 160);
+      const snippet = `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`;
+      const highlighted = escapeHtml(snippet).replace(highlightRe, '<mark>$1</mark>');
+      return `${yearHeading}<button type="button" class="reflection-result reflection-timeline-entry" data-jump-date="${key}">
+        <span class="reflection-result-date">${fmtKeyDate(key)}</span>
+        <span class="reflection-result-snippet reflection-timeline-text">${highlighted}</span>
+      </button>`;
+    }).join('');
+    const countLabel = `${allMatches.length} ${allMatches.length === 1 ? 'entrada' : 'entradas'} con ${escapeHtml(tagQuery)} · desde ${fmtKeyDate(allMatches[0])}`;
+    const truncatedNote = truncated ? ` · mostrando las ${TAG_TIMELINE_MAX} más recientes` : '';
+    reflectionSearchResults.innerHTML = `
+      <p class="hint-text reflection-timeline-count">${countLabel}${truncatedNote}</p>
+      ${rows}`;
+  }
 
   function renderReflectionSearchResults(query) {
     const q = query.trim().toLowerCase();
     if (!q) { reflectionSearchResults.innerHTML = ''; return; }
+    if (reflectionTagsEnabled() && q.startsWith('#') && q.length > 1) {
+      renderReflectionTagTimeline(q);
+      return;
+    }
     const matches = Object.keys(store.entries)
       .filter((key) => (store.entries[key].reflection || '').toLowerCase().includes(q))
       .sort()
@@ -2040,6 +2408,14 @@
 
   reflectionSearchInput.addEventListener('input', () => renderReflectionSearchResults(reflectionSearchInput.value));
 
+  reflectionTagsStrip.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-tag]');
+    if (!btn) return;
+    reflectionSearchInput.value = btn.dataset.tag;
+    renderReflectionSearchResults(reflectionSearchInput.value);
+    reflectionSearchInput.focus();
+  });
+
   reflectionSearchResults.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-jump-date]');
     if (!btn) return;
@@ -2047,6 +2423,89 @@
     currentDate = startOfDay(new Date(y, m - 1, d));
     switchTab('hoy');
     renderAll();
+  });
+
+  // "Sorpréndeme": unlike "en este día" (needs the calendar date to line up) or the
+  // tag timeline (needs you to remember a tag), this surfaces a random past reflection
+  // with no precondition beyond having written one — useful from the very first weeks.
+  const surpriseMeBtn = document.getElementById('surpriseMeBtn');
+  const surpriseMeResult = document.getElementById('surpriseMeResult');
+  let lastSurpriseKey = null;
+
+  function surpriseMeCandidates() {
+    const todayKey = dateKey(startOfDay(new Date()));
+    return Object.keys(store.entries).filter((key) => key !== todayKey && (store.entries[key].reflection || '').trim());
+  }
+
+  function renderSurpriseMe() {
+    const candidates = surpriseMeCandidates();
+    surpriseMeResult.hidden = false;
+    if (candidates.length === 0) {
+      surpriseMeResult.innerHTML = '<p class="hint-text">Todavía no tienes reflexiones guardadas para recordar.</p>';
+      return;
+    }
+    // Avoid showing the exact same entry twice in a row when there's more than one option.
+    const pool = (candidates.length > 1 && lastSurpriseKey) ? candidates.filter((k) => k !== lastSurpriseKey) : candidates;
+    const key = pool[Math.floor(Math.random() * pool.length)];
+    lastSurpriseKey = key;
+    const entry = store.entries[key];
+    const { summary, reflectionHtml } = lookbackSummaryHtml(entry);
+    surpriseMeResult.innerHTML = `
+      <div class="surprise-me-card">
+        <p class="surprise-me-date">${fmtKeyDate(key)}</p>
+        ${summary}
+        ${reflectionHtml}
+        <div class="surprise-me-actions">
+          <button type="button" class="secondary-btn" data-jump-date="${key}">Ver este día</button>
+          <button type="button" class="secondary-btn" id="surpriseMeAgainBtn">Otra</button>
+        </div>
+      </div>`;
+  }
+
+  surpriseMeBtn.addEventListener('click', renderSurpriseMe);
+  surpriseMeResult.addEventListener('click', (e) => {
+    if (e.target.closest('#surpriseMeAgainBtn')) { renderSurpriseMe(); return; }
+    const btn = e.target.closest('[data-jump-date]');
+    if (!btn) return;
+    const [y, m, d] = btn.dataset.jumpDate.split('-').map(Number);
+    currentDate = startOfDay(new Date(y, m - 1, d));
+    switchTab('hoy');
+    renderAll();
+  });
+
+  /* ---- Biblioteca (vista de Stats) ---- */
+  const booksStatsCard = document.getElementById('booksStatsCard');
+  const bookFilterChips = document.getElementById('bookFilterChips');
+  const bookBrowseList = document.getElementById('bookBrowseList');
+  let bookFilterStatus = 'all';
+
+  function renderBooksStats() {
+    const books = store.settings.books;
+    booksStatsCard.hidden = books.length === 0;
+    if (books.length === 0) return;
+    const counts = { all: books.length };
+    BOOK_STATUSES.forEach((s) => { counts[s.id] = books.filter((b) => b.status === s.id).length; });
+    const chips = [{ id: 'all', label: 'Todos' }, ...BOOK_STATUSES];
+    bookFilterChips.innerHTML = chips.map((c) =>
+      `<button type="button" class="filter-chip" data-book-filter="${c.id}" aria-pressed="${bookFilterStatus === c.id}">${escapeHtml(c.label)} · ${counts[c.id] || 0}</button>`
+    ).join('');
+    const filtered = bookFilterStatus === 'all' ? books : books.filter((b) => b.status === bookFilterStatus);
+    bookBrowseList.innerHTML = filtered.length ? filtered.map((b) => `
+      <li class="book-browse-item">
+        <span class="book-browse-main">
+          <span class="book-browse-title">${escapeHtml(b.title)}</span>
+          ${b.author ? `<span class="book-browse-author">${escapeHtml(b.author)}</span>` : ''}
+        </span>
+        <span class="book-browse-status book-status-${b.status}">${escapeHtml(bookStatusLabel(b.status))}</span>
+        ${b.rating > 0 ? `<span class="book-browse-rating">${'★'.repeat(b.rating)}${'☆'.repeat(5 - b.rating)}</span>` : ''}
+      </li>`).join('') : '<li class="task-empty-hint">Sin libros en este filtro.</li>';
+  }
+
+  bookFilterChips.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-book-filter]');
+    if (!btn) return;
+    bookFilterStatus = btn.dataset.bookFilter;
+    renderBooksStats();
   });
 
   const gratitudCard = document.getElementById('gratitudCard');
@@ -2302,10 +2761,21 @@
     // Today's "paused" flag always mirrors the travel-mode setting live — this has
     // to run both ways (not just set it true), otherwise turning travel mode back
     // off leaves today stuck as paused forever, since nothing else ever clears it.
+    // Only materializes today's entry when there's actually something to write —
+    // isDayLogged() treats any stored entry as "logged", so creating one on a mere
+    // visit (then having it persisted by an unrelated saveStore() later) would count
+    // today as registered before the user has entered anything.
     if (currentDate.getTime() === today.getTime()) {
-      const liveEntry = ensureEntry(key);
-      if (liveEntry.paused !== store.settings.travelModeActive) {
-        liveEntry.paused = store.settings.travelModeActive;
+      const wantPaused = store.settings.travelModeActive;
+      const existingEntry = getEntry(key);
+      if (existingEntry) {
+        if (existingEntry.paused !== wantPaused) {
+          existingEntry.paused = wantPaused;
+          saveStore();
+        }
+      } else if (wantPaused) {
+        const liveEntry = ensureEntry(key);
+        liveEntry.paused = true;
         saveStore();
       }
     }
@@ -4907,6 +5377,11 @@
   }
 
   /* ============ Stats: gráfico de línea con degradado + scrubbing táctil ============ */
+  // Each render replaces the chart's DOM (and its scrub handlers) but re-renders happen
+  // often (month navigation, any edit while Stats is open) — tracking the previous
+  // window-level handler per container lets us remove it before adding the new one,
+  // instead of leaking one extra 'pointerup' listener on window every time.
+  const scrubPointerUpHandlers = {};
   function renderScrubbableLineChart(containerId, points, opts) {
     const chart = document.getElementById(containerId);
     const { totalDays, color, unit, decimals = 1, gradientVar, mode = 'line' } = opts;
@@ -4992,7 +5467,12 @@
     let dragging = false;
     svg.addEventListener('pointerdown', (e) => { dragging = true; showScrub(e.clientX); });
     svg.addEventListener('pointermove', (e) => { if (dragging) showScrub(e.clientX); });
-    window.addEventListener('pointerup', () => { dragging = false; hideScrub(); });
+    if (scrubPointerUpHandlers[containerId]) {
+      window.removeEventListener('pointerup', scrubPointerUpHandlers[containerId]);
+    }
+    const onPointerUp = () => { dragging = false; hideScrub(); };
+    scrubPointerUpHandlers[containerId] = onPointerUp;
+    window.addEventListener('pointerup', onPointerUp);
     svg.addEventListener('pointerleave', () => { if (!dragging) hideScrub(); });
   }
 
@@ -5356,6 +5836,10 @@
     renderWeekdayPattern(year, monthIndex, lastDay);
     renderMissingDays(year, monthIndex, lastDay);
     reflectionSearchCard.hidden = !Object.keys(store.entries).some((key) => (store.entries[key].reflection || '').trim());
+    renderReflectionTagsStrip();
+    surpriseMeBtn.hidden = !surpriseMeEnabled();
+    if (!surpriseMeEnabled()) surpriseMeResult.hidden = true;
+    renderBooksStats();
 
     // Weekly tasks bars
     const weekKeys = new Set();
@@ -5606,6 +6090,7 @@
     const spendByCategory = {};
     let workoutDays = 0;
     let sleepSum = 0, sleepCount = 0;
+    let energySum = 0, energyCount = 0, stressSum = 0, stressCount = 0;
     let weightFirst = null, weightLast = null;
     let periodDays = 0;
 
@@ -5648,6 +6133,8 @@
         if ((w.durationMin > 0) || anyExercise) workoutDays++;
       }
       if (suenoEnabled() && entry.sleepHours) { sleepSum += entry.sleepHours; sleepCount++; }
+      if (energiaEnabled() && entry.energyLevel) { energySum += entry.energyLevel; energyCount++; }
+      if (energiaEnabled() && entry.stressLevel) { stressSum += entry.stressLevel; stressCount++; }
       if (pesoEnabled() && entry.weight != null) {
         if (weightFirst == null) weightFirst = entry.weight;
         weightLast = entry.weight;
@@ -5678,6 +6165,8 @@
       cig, joints, spend, topCategorySpend,
       workoutDays,
       sleepAvg: sleepCount > 0 ? sleepSum / sleepCount : 0,
+      energyAvg: energyCount > 0 ? energySum / energyCount : 0,
+      stressAvg: stressCount > 0 ? stressSum / stressCount : 0,
       weightDiff: (weightFirst != null && weightLast != null) ? weightLast - weightFirst : null,
       periodDays
     };
@@ -5703,6 +6192,12 @@
     }
     if (suenoEnabled() && stats.sleepAvg > 0) {
       tiles.push(wrappedTileData('var(--h-total)', `${stats.sleepAvg.toFixed(1)} h`, 'sueño medio', 'sleepAvg', stats.sleepAvg));
+    }
+    if (energiaEnabled() && stats.energyAvg > 0) {
+      tiles.push(wrappedTileData(healthColor(stats.energyAvg), `${stats.energyAvg.toFixed(1)} / 5`, 'energía media', 'energyAvg', stats.energyAvg));
+    }
+    if (energiaEnabled() && stats.stressAvg > 0) {
+      tiles.push(wrappedTileData(healthColor(6 - stats.stressAvg), `${stats.stressAvg.toFixed(1)} / 5`, 'estrés medio', 'stressAvg', stats.stressAvg));
     }
     if (workoutsEnabled() && stats.workoutDays > 0) {
       tiles.push(wrappedTileData('var(--h-teeth)', `${stats.workoutDays}`, stats.workoutDays === 1 ? 'día entrenado' : 'días entrenados', 'workoutDays', stats.workoutDays));
@@ -5749,6 +6244,14 @@
         if (t.raw >= 7.5) return 'Duermes lo que tu cuerpo necesita. La base de todo lo demás.';
         if (t.raw >= 6) return 'Cerca del objetivo — un poco más de sueño y notarás la diferencia.';
         return 'Menos horas de las recomendadas. El sueño es la palanca más infravalorada.';
+      case 'energyAvg':
+        if (t.raw >= 4) return 'Energía alta de media — se nota en cómo afrontas el día.';
+        if (t.raw >= 2.5) return 'Energía moderada, con margen para subir con mejor descanso o alimentación.';
+        return 'Energía baja de media — vale la pena mirar qué te la está drenando.';
+      case 'stressAvg':
+        if (t.raw <= 2) return 'Estrés bajo de media. Un buen periodo para el cuerpo y la cabeza.';
+        if (t.raw <= 3.5) return 'Estrés moderado — dentro de lo normal, sin pasarse de la raya.';
+        return 'Estrés alto de media — merece atención antes de que se acumule.';
       case 'workoutDays':
         if (t.raw >= 20) return 'Entrenaste la mayoría de los días. Un nivel de compromiso poco común.';
         if (t.raw >= 8) return 'Más de un entreno cada tres días — un ritmo que se puede mantener en el tiempo.';
@@ -5770,8 +6273,51 @@
 
   function wrappedTilesHtml(tileList) {
     return tileList
-      .map((t) => `<div class="wrapped-tile" style="background:${t.color}"><span class="wrapped-tile-value">${t.value}</span><span class="wrapped-tile-label">${t.label}</span></div>`)
+      .map((t) => `<div class="wrapped-tile" style="background:${t.color}"><span class="wrapped-tile-value">${t.value}</span><span class="wrapped-tile-label">${t.label}</span>${t.delta ? `<span class="wrapped-tile-delta ${t.delta.cls}">${t.delta.text}</span>` : ''}</div>`)
       .join('');
+  }
+
+  // Which tile kinds get a "vs. periodo anterior" delta, and in which direction
+  // a change counts as an improvement (not all metrics mean "more is better").
+  const WRAPPED_HIGHER_IS_BETTER = new Set(['completePct', 'streak', 'foodAvg', 'sleepAvg', 'workoutDays', 'energyAvg']);
+  const WRAPPED_LOWER_IS_BETTER = new Set(['stressAvg', 'spend']);
+  const WRAPPED_DELTA_THRESHOLD = { completePct: 1, streak: 0.5, workoutDays: 0.5, spend: 1 };
+  // computeWrappedStats() exposes the longest-streak figure as `longestStreak`, but the
+  // wrapped tile's own identifier is the shorter `streak` — map one to the other here
+  // instead of renaming the tile kind, which other code (WEEK_WRAPPED_KINDS, insight
+  // messages) keys off of.
+  const WRAPPED_KIND_FIELD = { streak: 'longestStreak' };
+  // These are 1-5 averages: unlike a day count or a euro amount, 0 can never be a real
+  // reading (an entry only contributes once it has a value), so 0 here always means
+  // "not tracked that period" rather than a genuine average of zero.
+  const WRAPPED_NO_DATA_IS_ZERO = new Set(['foodAvg', 'sleepAvg', 'energyAvg', 'stressAvg']);
+
+  function wrappedDeltaFor(kind, curRaw, prevStats) {
+    const higherBetter = WRAPPED_HIGHER_IS_BETTER.has(kind);
+    const lowerBetter = WRAPPED_LOWER_IS_BETTER.has(kind);
+    if (!higherBetter && !lowerBetter) return null;
+    if (!prevStats || prevStats.loggedDays === 0) return null;
+    const prevRaw = prevStats[WRAPPED_KIND_FIELD[kind] || kind];
+    if (prevRaw == null) return null;
+    const noPrevData = WRAPPED_NO_DATA_IS_ZERO.has(kind) ? prevRaw === 0 : (prevRaw === 0 && curRaw === 0);
+    if (noPrevData) return null;
+    const diff = curRaw - prevRaw;
+    const threshold = WRAPPED_DELTA_THRESHOLD[kind] != null ? WRAPPED_DELTA_THRESHOLD[kind] : 0.1;
+    if (Math.abs(diff) < threshold) return { text: '= igual que el periodo anterior', cls: 'flat' };
+    const improved = higherBetter ? diff > 0 : diff < 0;
+    const arrow = diff > 0 ? '↑' : '↓';
+    const amount = kind === 'spend' ? formatEuro(Math.abs(diff)) : Math.abs(diff).toFixed(1);
+    return { text: `${arrow} ${amount} vs. anterior`, cls: improved ? 'good' : 'bad' };
+  }
+
+  function attachWrappedDeltas(tileList, prevStats) {
+    if (!wrappedDeltasEnabled()) return tileList;
+    tileList.forEach((t) => {
+      if (!t.kind) return;
+      const delta = wrappedDeltaFor(t.kind, t.raw, prevStats);
+      if (delta) t.delta = delta;
+    });
+    return tileList;
   }
 
   // Renders a wrapped summary as a portrait share-card image (canvas), then uses the
@@ -5863,6 +6409,8 @@
     const text = resolveColor('var(--text)');
     const textMuted = resolveColor('var(--text-muted)');
     const brass = resolveColor('var(--accent-2)');
+    const good = resolveColor('var(--good)');
+    const danger = resolveColor('var(--danger)');
 
     const grad = ctx.createLinearGradient(0, 0, W, H);
     grad.addColorStop(0, navyStrong);
@@ -5904,6 +6452,11 @@
       ctx.fillStyle = textMuted;
       ctx.font = '400 24px -apple-system, sans-serif';
       ctx.fillText(t.label.toUpperCase(), x + 34, y + 138, tileW - 66);
+      if (t.delta) {
+        ctx.fillStyle = t.delta.cls === 'good' ? good : (t.delta.cls === 'bad' ? danger : textMuted);
+        ctx.font = '600 20px -apple-system, sans-serif';
+        ctx.fillText(t.delta.text, x + 34, y + 172, tileW - 66);
+      }
     });
 
     drawStitchLine(ctx, 60, H - 80, W - 60, brass);
@@ -6064,7 +6617,7 @@
   });
 
   let lastWeekWrappedShare = null;
-  const WEEK_WRAPPED_KINDS = new Set(['completePct', 'streak', 'workoutDays', 'sleepAvg']);
+  const WEEK_WRAPPED_KINDS = new Set(['completePct', 'streak', 'workoutDays', 'sleepAvg', 'energyAvg', 'stressAvg']);
 
   function renderWeekWrapped() {
     const card = document.getElementById('weekWrappedCard');
@@ -6080,7 +6633,14 @@
     if (stats.loggedDays === 0) { card.hidden = true; return; }
     card.hidden = false;
 
+    const prevMonday = new Date(wrapMonday);
+    prevMonday.setDate(wrapMonday.getDate() - 7);
+    const prevSunday = new Date(prevMonday);
+    prevSunday.setDate(prevMonday.getDate() + 6);
+    const prevStats = computeWrappedStats(prevMonday, prevSunday);
+
     let tileList = buildWrappedTileList(stats).filter((t) => WEEK_WRAPPED_KINDS.has(t.kind));
+    attachWrappedDeltas(tileList, prevStats);
     if (tileList.length === 0) tileList = [wrappedTileData('var(--surface-alt)', '–', 'Todavía sin datos suficientes')];
 
     const title = `Semana del ${weekRangeLabel(wrapMonday)}`;
@@ -6117,7 +6677,12 @@
     const stats = computeWrappedStats(new Date(wrapYear, wrapMonth, 1), new Date(wrapYear, wrapMonth, wrapLastDay));
     if (stats.loggedDays === 0) { card.hidden = true; return; }
     card.hidden = false;
+
+    const prevMonthDate = new Date(wrapYear, wrapMonth - 1, 1);
+    const prevStats = computeWrappedStats(prevMonthDate, new Date(prevMonthDate.getFullYear(), prevMonthDate.getMonth(), daysInMonth(prevMonthDate.getFullYear(), prevMonthDate.getMonth())));
+
     const tileList = buildWrappedTileList(stats);
+    attachWrappedDeltas(tileList, prevStats);
     const title = `Resumen de ${MONTHS_LONG[wrapMonth]}`;
     document.getElementById('monthWrappedTitle').textContent = title;
     document.getElementById('monthWrappedTiles').innerHTML = wrappedTilesHtml(tileList);
@@ -6149,7 +6714,11 @@
     const stats = computeWrappedStats(new Date(wrapYear, 0, 1), new Date(wrapYear, 11, 31));
     if (stats.loggedDays === 0) { card.hidden = true; return; }
     card.hidden = false;
+
+    const prevStats = computeWrappedStats(new Date(wrapYear - 1, 0, 1), new Date(wrapYear - 1, 11, 31));
+
     const tileList = buildWrappedTileList(stats);
+    attachWrappedDeltas(tileList, prevStats);
     document.getElementById('yearWrappedTitle').textContent = `Resumen de ${wrapYear}`;
     document.getElementById('yearWrappedTiles').innerHTML = wrappedTilesHtml(tileList);
     lastYearWrappedShare = { title: `${wrapYear}`, tiles: tileList };
@@ -6323,6 +6892,237 @@
     saveStore();
     renderHoy();
     if (activeTab === 'stats') renderStats();
+  });
+
+  const reflectionTagsToggle = document.getElementById('reflectionTagsToggle');
+  reflectionTagsToggle.checked = reflectionTagsEnabled();
+  reflectionTagsToggle.addEventListener('change', () => {
+    store.settings.reflectionTagsEnabled = reflectionTagsToggle.checked;
+    saveStore();
+    renderReflectionSearchResults(reflectionSearchInput.value);
+    if (activeTab === 'stats') renderStats();
+  });
+
+  const surpriseMeToggle = document.getElementById('surpriseMeToggle');
+  surpriseMeToggle.checked = surpriseMeEnabled();
+  surpriseMeToggle.addEventListener('change', () => {
+    store.settings.surpriseMeEnabled = surpriseMeToggle.checked;
+    saveStore();
+    if (activeTab === 'stats') renderStats();
+  });
+
+  const wrappedDeltasToggle = document.getElementById('wrappedDeltasToggle');
+  wrappedDeltasToggle.checked = wrappedDeltasEnabled();
+  wrappedDeltasToggle.addEventListener('change', () => {
+    store.settings.wrappedDeltasEnabled = wrappedDeltasToggle.checked;
+    saveStore();
+    if (activeTab === 'stats') renderStats();
+  });
+
+  /* ---- Libros ---- */
+  const bookManageList = document.getElementById('bookManageList');
+  const newBookTitleInput = document.getElementById('newBookTitleInput');
+  const newBookAuthorInput = document.getElementById('newBookAuthorInput');
+  const addBookBtn = document.getElementById('addBookBtn');
+
+  function renderBookManageList() {
+    const books = store.settings.books;
+    bookManageList.innerHTML = books.length ? books.map((b) => {
+      const statusOptions = BOOK_STATUSES.map((s) =>
+        `<option value="${s.id}"${s.id === b.status ? ' selected' : ''}>${escapeHtml(s.label)}</option>`
+      ).join('');
+      const ratingRow = b.status === 'leido' ? `
+        <div class="book-manage-row3">
+          <div class="book-rating" data-rating-book="${b.id}">
+            ${[1, 2, 3, 4, 5].map((n) =>
+              `<button type="button" class="book-rating-star${(b.rating || 0) >= n ? ' is-active' : ''}" data-rating-value="${n}" aria-label="Puntuar ${escapeHtml(b.title)} con ${n} ${n === 1 ? 'estrella' : 'estrellas'}">★</button>`
+            ).join('')}
+          </div>
+        </div>` : '';
+      return `
+      <li class="task-manage-item book-manage-item" data-task-id="${b.id}">
+        <div class="book-manage-row1">
+          <span class="task-manage-label">${escapeHtml(b.title)}</span>
+          <button type="button" class="task-remove-btn" data-remove-task="${b.id}" aria-label="Eliminar ${escapeHtml(b.title)}">×</button>
+        </div>
+        <div class="book-manage-row2">
+          <input type="text" class="task-add-input book-author-input" data-author-book="${b.id}" value="${escapeHtml(b.author || '')}" placeholder="Autor" maxlength="60" aria-label="Autor de ${escapeHtml(b.title)}" />
+          <select class="book-status-select" data-status-book="${b.id}" aria-label="Estado de ${escapeHtml(b.title)}">${statusOptions}</select>
+        </div>
+        ${ratingRow}
+      </li>`;
+    }).join('') : '<li class="task-empty-hint">No tienes libros todavía.</li>';
+  }
+
+  function addBook() {
+    const title = newBookTitleInput.value.trim();
+    if (!title) return;
+    const author = newBookAuthorInput.value.trim();
+    store.settings.books.push({ id: generateTaskId(), title, author, status: 'quiero_leer', rating: 0 });
+    saveStore();
+    newBookTitleInput.value = '';
+    newBookAuthorInput.value = '';
+    newBookTitleInput.focus();
+    renderBookManageList();
+    if (activeTab === 'stats') renderStats();
+  }
+  addBookBtn.addEventListener('click', addBook);
+  newBookTitleInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); newBookAuthorInput.focus(); }
+  });
+  newBookAuthorInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') addBook();
+  });
+
+  bookManageList.addEventListener('click', (e) => {
+    const removeBtn = e.target.closest('[data-remove-task]');
+    if (removeBtn) {
+      const id = removeBtn.dataset.removeTask;
+      const book = store.settings.books.find((b) => b.id === id);
+      deleteWithUndo(store.settings.books, id, book ? book.title : 'Libro', () => {
+        renderBookManageList();
+        if (activeTab === 'stats') renderStats();
+      });
+      return;
+    }
+    const starBtn = e.target.closest('[data-rating-value]');
+    if (starBtn) {
+      const container = starBtn.closest('[data-rating-book]');
+      const book = store.settings.books.find((b) => b.id === container.dataset.ratingBook);
+      if (!book) return;
+      const value = parseInt(starBtn.dataset.ratingValue, 10);
+      book.rating = book.rating === value ? 0 : value;
+      saveStore();
+      renderBookManageList();
+      if (activeTab === 'stats') renderStats();
+    }
+  });
+
+  // Author is free text typed live — update the data silently, without re-rendering
+  // the list, so a re-render doesn't yank focus out of the input mid-keystroke.
+  bookManageList.addEventListener('input', (e) => {
+    const authorInput = e.target.closest('[data-author-book]');
+    if (!authorInput) return;
+    const book = store.settings.books.find((b) => b.id === authorInput.dataset.authorBook);
+    if (book) { book.author = authorInput.value; saveStore(); }
+  });
+
+  bookManageList.addEventListener('change', (e) => {
+    const statusSelect = e.target.closest('[data-status-book]');
+    if (!statusSelect) return;
+    const book = store.settings.books.find((b) => b.id === statusSelect.dataset.statusBook);
+    if (!book) return;
+    book.status = statusSelect.value;
+    if (book.status !== 'leido') book.rating = 0;
+    saveStore();
+    renderBookManageList();
+    if (activeTab === 'stats') renderStats();
+  });
+
+  renderBookManageList();
+
+  /* ---- Ajustes: bloqueo con PIN ---- */
+  const pinEnabledToggle = document.getElementById('pinEnabledToggle');
+  const pinSetupGroup = document.getElementById('pinSetupGroup');
+  const pinChangeGroup = document.getElementById('pinChangeGroup');
+  const pinNewInput = document.getElementById('pinNewInput');
+  const pinConfirmInput = document.getElementById('pinConfirmInput');
+  const pinSetupError = document.getElementById('pinSetupError');
+  const pinSaveBtn = document.getElementById('pinSaveBtn');
+  const pinCancelBtn = document.getElementById('pinCancelBtn');
+  const pinChangeBtn = document.getElementById('pinChangeBtn');
+  // Whether the set/change-PIN form is open — separate from store.settings.pinEnabled
+  // (the actually-committed state) so toggling the switch on doesn't flip the real
+  // setting until a valid matching PIN is actually saved.
+  let pinFormOpen = false;
+  const biometricRow = document.getElementById('biometricRow');
+  const biometricToggle = document.getElementById('biometricToggle');
+  const biometricError = document.getElementById('biometricError');
+  // Populated once, asynchronously, right below — refreshPinUI() just reads it so the
+  // row can show/hide synchronously every time any PIN action re-renders the card.
+  let biometricAvailableCache = false;
+
+  function refreshPinUI() {
+    const enabled = store.settings.pinEnabled;
+    pinEnabledToggle.checked = enabled || pinFormOpen;
+    pinChangeGroup.hidden = !enabled || pinFormOpen;
+    pinSetupGroup.hidden = !pinFormOpen;
+    pinSetupError.hidden = true;
+    pinNewInput.value = '';
+    pinConfirmInput.value = '';
+    biometricRow.hidden = !(enabled && biometricAvailableCache) || pinFormOpen;
+    biometricToggle.checked = store.settings.biometricEnabled;
+    biometricError.hidden = true;
+  }
+
+  pinEnabledToggle.addEventListener('change', () => {
+    if (pinEnabledToggle.checked) {
+      pinFormOpen = true;
+      refreshPinUI();
+      pinNewInput.focus();
+    } else {
+      clearPin();
+      disableBiometric();
+      pinFormOpen = false;
+      refreshPinUI();
+      updateAccordionBadges();
+    }
+  });
+
+  biometricToggle.addEventListener('change', async () => {
+    biometricError.hidden = true;
+    if (biometricToggle.checked) {
+      biometricToggle.disabled = true;
+      try {
+        await registerBiometricCredential();
+        showSettingsToast('Desbloqueo biométrico activado');
+      } catch (e) {
+        biometricError.hidden = false;
+        biometricError.textContent = 'No se ha podido activar. Revisa que tengas Face ID/huella configurado en el dispositivo.';
+        biometricToggle.checked = false;
+      }
+      biometricToggle.disabled = false;
+    } else {
+      disableBiometric();
+    }
+    updateAccordionBadges();
+  });
+
+  pinChangeBtn.addEventListener('click', () => {
+    pinFormOpen = true;
+    refreshPinUI();
+    pinNewInput.focus();
+  });
+
+  pinCancelBtn.addEventListener('click', () => {
+    pinFormOpen = false;
+    refreshPinUI();
+  });
+
+  pinSaveBtn.addEventListener('click', async () => {
+    const a = pinNewInput.value.trim();
+    const b = pinConfirmInput.value.trim();
+    if (!/^\d{4}$/.test(a)) {
+      pinSetupError.hidden = false;
+      pinSetupError.textContent = 'El PIN debe tener 4 dígitos.';
+      return;
+    }
+    if (a !== b) {
+      pinSetupError.hidden = false;
+      pinSetupError.textContent = 'Los dos PIN no coinciden.';
+      return;
+    }
+    await setPin(a);
+    pinFormOpen = false;
+    refreshPinUI();
+    updateAccordionBadges();
+    showSettingsToast('PIN activado');
+  });
+
+  refreshPinUI();
+  biometricPlatformAvailable().then((avail) => {
+    biometricAvailableCache = avail;
+    refreshPinUI();
   });
 
   addDailyTaskBtn.addEventListener('click', addDailyTask);
@@ -7566,7 +8366,16 @@
     const todayKey = dateKey(now);
     if (now < target || store.lastNotifiedDate === todayKey || isTodayComplete()) return;
     const title = 'Bitácora Diaria';
-    const body = 'No olvides rellenar tu bitácora de hoy.';
+    // currentStreak() counts "today" only once something's logged, so at this point
+    // (today still incomplete) it's the streak built through yesterday — exactly the
+    // one actually on the line if nothing gets logged today.
+    const streak = currentStreak();
+    let body = 'No olvides rellenar tu bitácora de hoy.';
+    if (streak > 0) {
+      body = getEntry(todayKey)
+        ? `Te faltan algunos hábitos para completar hoy — llevas ${streak} ${streak === 1 ? 'día seguido' : 'días seguidos'}.`
+        : `Llevas ${streak} ${streak === 1 ? 'día seguido' : 'días seguidos'} — no los pierdas, registra algo hoy.`;
+    }
     if (navigator.serviceWorker && navigator.serviceWorker.ready) {
       navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, { body, icon: 'icons/icon-192.png' }));
     } else {
