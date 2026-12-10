@@ -85,7 +85,9 @@
       pinHash: null,
       pinSalt: null,
       biometricEnabled: false,
-      biometricCredentialId: null
+      biometricCredentialId: null,
+      recoveryCodeHash: null,
+      recoveryCodeSalt: null
     };
   }
 
@@ -150,6 +152,9 @@
       // resolving — a changed fingerprint enrollment, a browser data clear, etc.), so
       // it can't be the only thing standing between the lock screen and the data.
       if (!parsed.settings.pinEnabled || !parsed.settings.biometricCredentialId) parsed.settings.biometricEnabled = false;
+      if (typeof parsed.settings.recoveryCodeHash !== 'string') parsed.settings.recoveryCodeHash = null;
+      if (typeof parsed.settings.recoveryCodeSalt !== 'string') parsed.settings.recoveryCodeSalt = null;
+      if (!parsed.settings.pinEnabled) { parsed.settings.recoveryCodeHash = null; parsed.settings.recoveryCodeSalt = null; }
       if (!Array.isArray(parsed.settings.purchaseCategories) || parsed.settings.purchaseCategories.length === 0) {
         parsed.settings.purchaseCategories = defaultSettings().purchaseCategories;
       }
@@ -397,6 +402,39 @@
     return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
+  // No ambiguous characters (0/O, 1/I/L) — this gets handwritten or screenshotted once
+  // and typed back under stress (locked out, can't remember the PIN), so legibility
+  // matters more than entropy here.
+  const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  function generateRecoveryCode() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    let raw = '';
+    for (let i = 0; i < 12; i++) raw += RECOVERY_CODE_ALPHABET[bytes[i] % RECOVERY_CODE_ALPHABET.length];
+    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+  }
+
+  // Stored the same way as the PIN (hash + salt, never the plaintext) — shown to the
+  // user exactly once right after it's generated, since that's the only copy that will
+  // ever exist on our side.
+  async function setRecoveryCode() {
+    const code = generateRecoveryCode();
+    const salt = randomHex(16);
+    const hash = await sha256Hex(salt + code);
+    store.settings.recoveryCodeSalt = salt;
+    store.settings.recoveryCodeHash = hash;
+    saveStore();
+    return code;
+  }
+
+  async function verifyRecoveryCode(code) {
+    if (!store.settings.recoveryCodeHash || !store.settings.recoveryCodeSalt) return false;
+    const normalized = code.trim().toUpperCase();
+    const hash = await sha256Hex(store.settings.recoveryCodeSalt + normalized);
+    return hash === store.settings.recoveryCodeHash;
+  }
+
+  // Returns the new recovery code (to show once) so callers — initial setup, a PIN
+  // change, or the lock screen's own recovery flow — can all display it the same way.
   async function setPin(pin) {
     const salt = randomHex(16);
     const hash = await sha256Hex(salt + pin);
@@ -404,12 +442,15 @@
     store.settings.pinHash = hash;
     store.settings.pinEnabled = true;
     saveStore();
+    return await setRecoveryCode();
   }
 
   function clearPin() {
     store.settings.pinEnabled = false;
     store.settings.pinHash = null;
     store.settings.pinSalt = null;
+    store.settings.recoveryCodeHash = null;
+    store.settings.recoveryCodeSalt = null;
     saveStore();
   }
 
@@ -500,8 +541,23 @@
   const lockKeypad = document.getElementById('lockKeypad');
   const lockBackBtn = document.getElementById('lockBackBtn');
   const lockForgotBtn = document.getElementById('lockForgotBtn');
+  const lockRecoveryView = document.getElementById('lockRecoveryView');
+  const lockRecoveryInput = document.getElementById('lockRecoveryInput');
+  const lockRecoveryError = document.getElementById('lockRecoveryError');
+  const lockRecoveryVerifyBtn = document.getElementById('lockRecoveryVerifyBtn');
+  const lockRecoveryCancelBtn = document.getElementById('lockRecoveryCancelBtn');
+  const lockRecoveryWipeBtn = document.getElementById('lockRecoveryWipeBtn');
+  const lockNewPinView = document.getElementById('lockNewPinView');
+  const lockNewPinInput = document.getElementById('lockNewPinInput');
+  const lockNewPinConfirmInput = document.getElementById('lockNewPinConfirmInput');
+  const lockNewPinError = document.getElementById('lockNewPinError');
+  const lockNewPinSaveBtn = document.getElementById('lockNewPinSaveBtn');
+  const lockRecoveryCodeView = document.getElementById('lockRecoveryCodeView');
+  const lockRecoveryCodeValue = document.getElementById('lockRecoveryCodeValue');
+  const lockRecoveryCodeDoneBtn = document.getElementById('lockRecoveryCodeDoneBtn');
   let lockEntered = '';
   let lockBusy = false;
+  let lockBiometricBusy = false;
 
   function renderLockDots() {
     lockDotsEl.innerHTML = Array.from({ length: PIN_LENGTH }, (_, i) =>
@@ -509,15 +565,51 @@
     ).join('');
   }
 
-  function showLockPinView() {
+  function hideAllLockViews() {
     lockBiometricView.hidden = true;
+    lockPinView.hidden = true;
+    lockRecoveryView.hidden = true;
+    lockNewPinView.hidden = true;
+    lockRecoveryCodeView.hidden = true;
+    // "He olvidado mi PIN" only makes sense from the biometric/PIN entry views — showing
+    // it again inside the recovery flow it already opened is just noise, and inside the
+    // new-PIN/new-code views it would offer to wipe data mid-recovery for no reason.
+    lockForgotBtn.hidden = true;
+  }
+
+  async function runBiometricAttempt() {
+    if (lockBiometricBusy) return;
+    lockBiometricBusy = true;
+    lockBiometricBtn.disabled = true;
+    lockBiometricHint.textContent = 'Comprobando…';
+    const ok = await attemptBiometricUnlock();
+    lockBiometricBusy = false;
+    lockBiometricBtn.disabled = false;
+    if (ok) { hideLock(); return; }
+    lockBiometricHint.textContent = 'No se ha podido verificar. Inténtalo de nuevo o usa el PIN.';
+  }
+
+  function showLockPinView() {
+    hideAllLockViews();
     lockPinView.hidden = false;
     lockUseBiometricBtn.hidden = !store.settings.biometricEnabled;
+    lockForgotBtn.hidden = false;
   }
   function showLockBiometricView() {
+    hideAllLockViews();
     lockBiometricHint.textContent = 'Toca para desbloquear';
     lockBiometricView.hidden = false;
-    lockPinView.hidden = true;
+    lockForgotBtn.hidden = false;
+    // The whole point of this view is not having to tap the icon — the OS prompt
+    // fires the moment the screen appears, same as a banking app. The button stays
+    // for a manual retry if the automatic attempt gets cancelled or simply fails.
+    runBiometricAttempt();
+  }
+  function showLockRecoveryView() {
+    hideAllLockViews();
+    lockRecoveryInput.value = '';
+    lockRecoveryError.hidden = true;
+    lockRecoveryView.hidden = false;
   }
 
   function showLock() {
@@ -533,14 +625,7 @@
     lockOverlay.hidden = true;
   }
 
-  lockBiometricBtn.addEventListener('click', async () => {
-    lockBiometricBtn.disabled = true;
-    lockBiometricHint.textContent = 'Comprobando…';
-    const ok = await attemptBiometricUnlock();
-    lockBiometricBtn.disabled = false;
-    if (ok) { hideLock(); return; }
-    lockBiometricHint.textContent = 'No se ha podido verificar. Inténtalo de nuevo o usa el PIN.';
-  });
+  lockBiometricBtn.addEventListener('click', runBiometricAttempt);
   lockUsePinBtn.addEventListener('click', showLockPinView);
   lockUseBiometricBtn.addEventListener('click', showLockBiometricView);
 
@@ -575,16 +660,70 @@
     if (btn) pressLockDigit(btn.dataset.lockDigit);
   });
   lockBackBtn.addEventListener('click', pressLockBackspace);
+  // Scoped to the PIN view specifically (not just "overlay visible") — the recovery
+  // and new-PIN views hold real text inputs where digits must type normally, not get
+  // hijacked as dot-by-dot PIN presses in the background.
   document.addEventListener('keydown', (e) => {
-    if (lockOverlay.hidden) return;
+    if (lockOverlay.hidden || lockPinView.hidden) return;
     if (/^[0-9]$/.test(e.key)) pressLockDigit(e.key);
     else if (e.key === 'Backspace') pressLockBackspace();
   });
+
   lockForgotBtn.addEventListener('click', () => {
+    if (store.settings.recoveryCodeHash) {
+      showLockRecoveryView();
+      return;
+    }
     if (!confirm('Si no recuerdas el PIN, la única salida es borrar todos los datos de este dispositivo (no se puede deshacer). ¿Borrar y empezar de cero?')) return;
     localStorage.removeItem(STORAGE_KEY);
     location.reload();
   });
+
+  lockRecoveryCancelBtn.addEventListener('click', () => {
+    if (store.settings.biometricEnabled) showLockBiometricView();
+    else showLockPinView();
+  });
+
+  lockRecoveryVerifyBtn.addEventListener('click', async () => {
+    const code = lockRecoveryInput.value.trim();
+    if (!code) return;
+    const ok = await verifyRecoveryCode(code);
+    if (!ok) { lockRecoveryError.hidden = false; return; }
+    hideAllLockViews();
+    lockNewPinInput.value = '';
+    lockNewPinConfirmInput.value = '';
+    lockNewPinError.hidden = true;
+    lockNewPinView.hidden = false;
+  });
+
+  lockRecoveryWipeBtn.addEventListener('click', () => {
+    if (!confirm('Esto borrará todos tus datos de este dispositivo (no se puede deshacer). ¿Continuar?')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    location.reload();
+  });
+
+  lockNewPinSaveBtn.addEventListener('click', async () => {
+    const a = lockNewPinInput.value.trim();
+    const b = lockNewPinConfirmInput.value.trim();
+    if (!/^\d{4}$/.test(a)) {
+      lockNewPinError.hidden = false;
+      lockNewPinError.textContent = 'El PIN debe tener 4 dígitos.';
+      return;
+    }
+    if (a !== b) {
+      lockNewPinError.hidden = false;
+      lockNewPinError.textContent = 'Los dos PIN no coinciden.';
+      return;
+    }
+    // Recovering invalidates the old recovery code (it's single-use by design) and
+    // issues a fresh one tied to the new PIN, shown once more before letting them in.
+    const newCode = await setPin(a);
+    hideAllLockViews();
+    lockRecoveryCodeValue.textContent = newCode;
+    lockRecoveryCodeView.hidden = false;
+  });
+
+  lockRecoveryCodeDoneBtn.addEventListener('click', hideLock);
 
   if (store.settings.pinEnabled) showLock();
 
@@ -7031,6 +7170,10 @@
   const pinSaveBtn = document.getElementById('pinSaveBtn');
   const pinCancelBtn = document.getElementById('pinCancelBtn');
   const pinChangeBtn = document.getElementById('pinChangeBtn');
+  const pinRegenCodeBtn = document.getElementById('pinRegenCodeBtn');
+  const pinRecoveryCodeReveal = document.getElementById('pinRecoveryCodeReveal');
+  const pinRecoveryCodeValue = document.getElementById('pinRecoveryCodeValue');
+  const pinRecoveryCodeDoneBtn = document.getElementById('pinRecoveryCodeDoneBtn');
   // Whether the set/change-PIN form is open — separate from store.settings.pinEnabled
   // (the actually-committed state) so toggling the switch on doesn't flip the real
   // setting until a valid matching PIN is actually saved.
@@ -7050,10 +7193,31 @@
     pinSetupError.hidden = true;
     pinNewInput.value = '';
     pinConfirmInput.value = '';
+    pinRecoveryCodeReveal.hidden = true;
     biometricRow.hidden = !(enabled && biometricAvailableCache) || pinFormOpen;
     biometricToggle.checked = store.settings.biometricEnabled;
     biometricError.hidden = true;
   }
+
+  // Shown right after setPin()/setRecoveryCode() hands back a fresh code — this is the
+  // only time it's ever visible in plaintext, so both the PIN form and the "change PIN"
+  // view are hidden underneath it until the user confirms they've saved it.
+  function showPinRecoveryCode(code) {
+    pinSetupGroup.hidden = true;
+    pinChangeGroup.hidden = true;
+    pinRecoveryCodeValue.textContent = code;
+    pinRecoveryCodeReveal.hidden = false;
+  }
+
+  pinRecoveryCodeDoneBtn.addEventListener('click', () => {
+    pinRecoveryCodeReveal.hidden = true;
+    refreshPinUI();
+  });
+
+  pinRegenCodeBtn.addEventListener('click', async () => {
+    const code = await setRecoveryCode();
+    showPinRecoveryCode(code);
+  });
 
   pinEnabledToggle.addEventListener('change', () => {
     if (pinEnabledToggle.checked) {
@@ -7112,11 +7276,12 @@
       pinSetupError.textContent = 'Los dos PIN no coinciden.';
       return;
     }
-    await setPin(a);
+    const code = await setPin(a);
     pinFormOpen = false;
     refreshPinUI();
     updateAccordionBadges();
     showSettingsToast('PIN activado');
+    showPinRecoveryCode(code);
   });
 
   refreshPinUI();
