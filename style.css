@@ -966,6 +966,94 @@ main {
   50% { box-shadow: 0 0 0 6px transparent; }
 }
 
+.voice-notes-section {
+  margin-top: 10px;
+}
+.voice-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.voice-note-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+.voice-note-play {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.voice-note-play svg { width: 14px; height: 14px; }
+.voice-note-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.voice-note-time {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.voice-note-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.voice-note-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+}
+.voice-note-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 17px;
+  line-height: 1;
+}
+.record-voice-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.record-voice-btn svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.record-voice-btn.is-recording {
+  border: 1px solid var(--claret);
+  background: var(--claret-soft);
+  color: var(--claret);
+  animation: dictatePulse 1.1s ease-in-out infinite;
+}
+
 /* ---------- Meals ---------- */
 .meal-card + .meal-card {
   position: relative;

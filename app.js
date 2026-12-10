@@ -300,6 +300,7 @@
             entry.meals[meal] = { time: '', desc: '', health: 0 };
           }
         });
+        if (!Array.isArray(entry.voiceNotes)) entry.voiceNotes = [];
       });
       return parsed;
   }
@@ -335,6 +336,7 @@
       test: false,
       teeth: 0,
       reflection: '',
+      voiceNotes: [],
       habitNotes: {},
       badHabits: {},
       supplements: {},
@@ -764,6 +766,8 @@
   const CROSS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" stroke-linecap="round"/></svg>';
   const RIBBON_OUTLINE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.8-6 3.8V5.5a1 1 0 0 1 1-1Z" stroke-linejoin="round"/></svg>';
   const RIBBON_FILLED_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.8-6 3.8V5.5a1 1 0 0 1 1-1Z"/></svg>';
+  const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8,5.5 L19,12 L8,18.5 Z"/></svg>';
+  const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7.5" y="5.5" width="3.3" height="13" rx="1"/><rect x="13.2" y="5.5" width="3.3" height="13" rx="1"/></svg>';
 
   function daysInMonth(year, monthIndex) {
     return new Date(year, monthIndex + 1, 0).getDate();
@@ -782,6 +786,7 @@
   function switchTab(tab) {
     const changed = activeTab !== tab;
     activeTab = tab;
+    if (changed) stopVoicePlayback();
     tabButtons.forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tab));
     panels.forEach((p) => { p.hidden = p.dataset.panel !== tab; });
     daySelector.style.display = (tab === 'stats' || tab === 'ajustes') ? 'none' : 'flex';
@@ -1148,11 +1153,13 @@
   }
 
   document.getElementById('prevDay').addEventListener('click', () => {
+    stopVoicePlayback();
     currentDate = new Date(currentDate.getTime() - DAY_MS);
     renderAll();
     playDayTurn('prev');
   });
   document.getElementById('nextDay').addEventListener('click', () => {
+    stopVoicePlayback();
     currentDate = new Date(currentDate.getTime() + DAY_MS);
     renderAll();
     playDayTurn('next');
@@ -1834,6 +1841,159 @@
     });
   }
 
+  /* ============ Notas de voz en la reflexión ============ */
+  // Grabaciones cortas (MediaRecorder), guardadas como data URL dentro de la propia
+  // entrada del día — así viajan con el resto del backup/exportación sin añadir
+  // ninguna infraestructura nueva. Un tope de duración evita que una grabación larga
+  // se coma el localStorage disponible.
+  const voiceNotesList = document.getElementById('voiceNotesList');
+  const recordVoiceBtn = document.getElementById('recordVoiceBtn');
+  const recordVoiceBtnLabel = document.getElementById('recordVoiceBtnLabel');
+  const MAX_VOICE_NOTE_MS = 3 * 60 * 1000;
+
+  function formatVoiceDuration(totalSeconds) {
+    const s = Math.max(0, Math.round(totalSeconds));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  let currentlyPlayingAudio = null;
+  let currentlyPlayingId = null;
+
+  function stopVoicePlayback() {
+    if (currentlyPlayingAudio) currentlyPlayingAudio.pause();
+    currentlyPlayingAudio = null;
+    if (currentlyPlayingId) {
+      const btn = voiceNotesList.querySelector(`[data-play-voice="${currentlyPlayingId}"]`);
+      if (btn) btn.innerHTML = PLAY_ICON_SVG;
+      const fill = voiceNotesList.querySelector(`[data-voice-progress="${currentlyPlayingId}"]`);
+      if (fill) fill.style.width = '0%';
+    }
+    currentlyPlayingId = null;
+  }
+
+  function renderVoiceNotes() {
+    const entry = getEntry(dateKey(currentDate));
+    const notes = (entry && entry.voiceNotes) || [];
+    voiceNotesList.innerHTML = notes.map((n) => `
+      <div class="voice-note-item">
+        <button type="button" class="voice-note-play" data-play-voice="${n.id}" aria-label="Reproducir nota de voz">${PLAY_ICON_SVG}</button>
+        <div class="voice-note-meta">
+          <span class="voice-note-time">${formatVoiceDuration(n.duration)}${n.createdAt ? ` · ${n.createdAt}` : ''}</span>
+          <div class="voice-note-progress"><div class="voice-note-progress-fill" data-voice-progress="${n.id}"></div></div>
+        </div>
+        <button type="button" class="voice-note-remove" data-remove-voice="${n.id}" aria-label="Eliminar nota de voz">×</button>
+      </div>`).join('');
+    if (currentlyPlayingId) {
+      const btn = voiceNotesList.querySelector(`[data-play-voice="${currentlyPlayingId}"]`);
+      if (btn) btn.innerHTML = PAUSE_ICON_SVG;
+    }
+  }
+
+  voiceNotesList.addEventListener('click', (e) => {
+    const playBtn = e.target.closest('[data-play-voice]');
+    if (playBtn) {
+      const id = playBtn.dataset.playVoice;
+      if (currentlyPlayingId === id) { stopVoicePlayback(); renderVoiceNotes(); return; }
+      const entry = getEntry(dateKey(currentDate));
+      const note = entry && (entry.voiceNotes || []).find((n) => n.id === id);
+      if (!note) return;
+      stopVoicePlayback();
+      const audio = new Audio(note.dataUrl);
+      currentlyPlayingAudio = audio;
+      currentlyPlayingId = id;
+      renderVoiceNotes();
+      const fill = voiceNotesList.querySelector(`[data-voice-progress="${id}"]`);
+      audio.addEventListener('timeupdate', () => {
+        if (fill && audio.duration) fill.style.width = `${(audio.currentTime / audio.duration) * 100}%`;
+      });
+      audio.addEventListener('ended', () => { stopVoicePlayback(); renderVoiceNotes(); });
+      audio.play().catch(() => { stopVoicePlayback(); renderVoiceNotes(); });
+      return;
+    }
+    const removeBtn = e.target.closest('[data-remove-voice]');
+    if (removeBtn) {
+      const id = removeBtn.dataset.removeVoice;
+      if (currentlyPlayingId === id) stopVoicePlayback();
+      const entry = ensureEntry(dateKey(currentDate));
+      entry.voiceNotes = (entry.voiceNotes || []).filter((n) => n.id !== id);
+      saveStore();
+      renderVoiceNotes();
+    }
+  });
+
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    recordVoiceBtn.hidden = false;
+    let recorder = null;
+    let chunks = [];
+    let startTime = 0;
+    let tickTimer = null;
+    let autoStopTimer = null;
+
+    function resetRecordButton() {
+      clearInterval(tickTimer);
+      clearTimeout(autoStopTimer);
+      recordVoiceBtn.classList.remove('is-recording');
+      recordVoiceBtn.setAttribute('aria-pressed', 'false');
+      recordVoiceBtnLabel.textContent = 'Grabar nota de voz';
+    }
+
+    recordVoiceBtn.addEventListener('click', async () => {
+      if (recorder && recorder.state === 'recording') {
+        recorder.stop();
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.addEventListener('dataavailable', (e) => { if (e.data.size > 0) chunks.push(e.data); });
+        recorder.addEventListener('stop', async () => {
+          stream.getTracks().forEach((t) => t.stop());
+          const durationSec = (Date.now() - startTime) / 1000;
+          resetRecordButton();
+          if (durationSec < 1) return;
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          const dataUrl = await blobToDataUrl(blob);
+          const key = dateKey(currentDate);
+          const entry = ensureEntry(key);
+          entry.voiceNotes = entry.voiceNotes || [];
+          const note = { id: generateTaskId(), dataUrl, duration: durationSec, createdAt: new Date().toTimeString().slice(0, 5) };
+          entry.voiceNotes.push(note);
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+          } catch (err) {
+            entry.voiceNotes.pop();
+            alert('La nota de voz no se pudo guardar — el almacenamiento del dispositivo está lleno. Prueba a borrar alguna grabación antigua o a hacer notas más cortas.');
+            renderVoiceNotes();
+            return;
+          }
+          renderVoiceNotes();
+        });
+        recorder.start();
+        startTime = Date.now();
+        recordVoiceBtn.classList.add('is-recording');
+        recordVoiceBtn.setAttribute('aria-pressed', 'true');
+        tickTimer = setInterval(() => {
+          recordVoiceBtnLabel.textContent = `Grabando… ${formatVoiceDuration((Date.now() - startTime) / 1000)}`;
+        }, 500);
+        autoStopTimer = setTimeout(() => {
+          if (recorder && recorder.state === 'recording') recorder.stop();
+        }, MAX_VOICE_NOTE_MS);
+      } catch (err) {
+        // Permiso de micrófono denegado u otro error — el botón queda listo para reintentar.
+      }
+    });
+  }
+
   function goalDueLabel(dueDate) {
     if (!dueDate) return '';
     const [y, m, d] = dueDate.split('-').map(Number);
@@ -2282,6 +2442,7 @@
 
     reflectionInput.value = entry.reflection || '';
     reflectionHint.textContent = 'Guardado automáticamente';
+    renderVoiceNotes();
   }
 
   function renderObjetivos(entry) {
