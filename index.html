@@ -67,6 +67,30 @@
       <button type="button" class="lock-use-pin-btn" id="lockUseBiometricBtn" hidden>Usar Face ID / huella</button>
     </div>
 
+    <div id="lockRecoveryView" hidden>
+      <p class="lock-recovery-text">Introduce tu código de recuperación (el que guardaste al activar el PIN) para recuperar el acceso sin borrar tus datos.</p>
+      <input type="text" id="lockRecoveryInput" class="lock-recovery-input" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" />
+      <p class="lock-error" id="lockRecoveryError" hidden>Código incorrecto.</p>
+      <button type="button" class="secondary-btn" id="lockRecoveryVerifyBtn">Verificar</button>
+      <button type="button" class="lock-use-pin-btn" id="lockRecoveryCancelBtn">Cancelar</button>
+      <button type="button" class="lock-forgot-btn" id="lockRecoveryWipeBtn">No tengo código: borrar todos los datos</button>
+    </div>
+
+    <div id="lockNewPinView" hidden>
+      <p class="lock-recovery-text">Código correcto. Define un PIN nuevo.</p>
+      <input type="password" id="lockNewPinInput" inputmode="numeric" pattern="[0-9]*" maxlength="4" class="lock-recovery-input" placeholder="Nuevo PIN" autocomplete="off" />
+      <input type="password" id="lockNewPinConfirmInput" inputmode="numeric" pattern="[0-9]*" maxlength="4" class="lock-recovery-input" placeholder="Confirmar PIN" autocomplete="off" />
+      <p class="lock-error" id="lockNewPinError" hidden></p>
+      <button type="button" class="secondary-btn" id="lockNewPinSaveBtn">Guardar PIN nuevo</button>
+    </div>
+
+    <div id="lockRecoveryCodeView" hidden>
+      <p class="lock-recovery-text">Tu código de recuperación nuevo:</p>
+      <p class="lock-recovery-code" id="lockRecoveryCodeValue"></p>
+      <p class="lock-recovery-text">Guárdalo en un lugar seguro — es la única forma de volver a entrar sin borrar tus datos si olvidas el PIN, y no se puede volver a mostrar.</p>
+      <button type="button" class="secondary-btn" id="lockRecoveryCodeDoneBtn">Ya lo he guardado</button>
+    </div>
+
     <button type="button" class="lock-forgot-btn" id="lockForgotBtn">He olvidado mi PIN</button>
   </div>
 </div>
@@ -1045,9 +1069,18 @@
                 <button type="button" class="secondary-btn" id="pinCancelBtn">Cancelar</button>
               </div>
             </div>
+            <div id="pinRecoveryCodeReveal" hidden>
+              <p class="hint-text">Tu código de recuperación:</p>
+              <p class="lock-recovery-code" id="pinRecoveryCodeValue"></p>
+              <p class="hint-text hint-warning">Guárdalo en un lugar seguro — es la única forma de recuperar el acceso sin borrar tus datos si olvidas el PIN. No se puede volver a mostrar.</p>
+              <button type="button" class="secondary-btn" id="pinRecoveryCodeDoneBtn">Ya lo he guardado</button>
+            </div>
             <div id="pinChangeGroup" hidden>
               <p class="hint-text" id="pinActiveHint">PIN activado.</p>
-              <button type="button" class="secondary-btn" id="pinChangeBtn">Cambiar PIN</button>
+              <div class="pin-setup-actions">
+                <button type="button" class="secondary-btn" id="pinChangeBtn">Cambiar PIN</button>
+                <button type="button" class="secondary-btn" id="pinRegenCodeBtn">Ver nuevo código de recuperación</button>
+              </div>
             </div>
             <div id="biometricRow" class="setting-row" hidden>
               <span>Desbloquear con Face ID / huella</span>

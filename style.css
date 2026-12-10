@@ -271,6 +271,24 @@
   background: transparent;
   border-color: transparent;
 }
+/* Every lock-card sub-view (biometric/PIN/recovery/new-PIN/recovery-code) is its own
+   flex column so each child centers regardless of being a block <p> or a button with
+   an explicit width — a plain block div here left each child's own horizontal position
+   up to its own display type, which is what made the fingerprint button hug the left
+   edge instead of sitting under the lock icon/title above it. */
+/* :not([hidden]) is load-bearing — an ID selector outranks the UA stylesheet's
+   [hidden]{display:none} on specificity alone, so without this guard all five views
+   render stacked on top of each other regardless of which one JS actually shows. */
+#lockBiometricView:not([hidden]),
+#lockPinView:not([hidden]),
+#lockRecoveryView:not([hidden]),
+#lockNewPinView:not([hidden]),
+#lockRecoveryCodeView:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
 .lock-biometric-hint {
   font-size: 13px;
   color: var(--text-muted);
@@ -316,6 +334,37 @@
   display: flex;
   gap: 8px;
   margin-top: 4px;
+}
+.lock-recovery-text {
+  font-size: 13px;
+  color: var(--text-muted);
+  text-align: center;
+  margin: 4px 0;
+}
+.lock-recovery-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+  color: var(--text);
+  padding: 10px 12px;
+  font-size: 15px;
+  text-align: center;
+  letter-spacing: 1px;
+  font-family: inherit;
+  margin: 8px 0;
+}
+.lock-recovery-code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: var(--claret);
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 10px 16px;
+  margin: 8px 0;
 }
 .pin-setup-actions .secondary-btn {
   flex: 1;
