@@ -393,6 +393,7 @@
   50% { box-shadow: 0 0 0 10px transparent; }
 }
 .voice-summary-transcript {
+  width: 100%;
   min-height: 48px;
   padding: 12px;
   border-radius: 10px;
@@ -400,7 +401,14 @@
   border: 1px solid var(--border);
   font-size: 14px;
   color: var(--text);
-  white-space: pre-line;
+  font-family: inherit;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.voice-summary-markall-row {
+  display: flex;
+  gap: 16px;
+  margin: 0 0 6px;
 }
 .voice-summary-items {
   list-style: none;

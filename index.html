@@ -108,12 +108,16 @@
         </button>
         <p class="hint-text" id="voiceSummaryMicHint">Toca para empezar a grabar</p>
       </div>
-      <p class="voice-summary-transcript" id="voiceSummaryTranscript"></p>
+      <textarea class="voice-summary-transcript" id="voiceSummaryTranscript" placeholder="Aquí aparecerá lo que digas — también puedes escribir o corregir el texto a mano." rows="4"></textarea>
       <button type="button" class="secondary-btn" id="voiceSummaryDoneBtn" hidden>Listo, analizar</button>
     </div>
 
     <div id="voiceSummaryReviewView" hidden>
       <p class="hint-text">He entendido esto de lo que has dicho. Desmarca lo que no quieras aplicar, o corrígelo:</p>
+      <div class="voice-summary-markall-row">
+        <button type="button" class="link-btn" id="voiceSummaryMarkAllBtn">Marcar todo</button>
+        <button type="button" class="link-btn" id="voiceSummaryUnmarkAllBtn">Desmarcar todo</button>
+      </div>
       <ul class="voice-summary-items" id="voiceSummaryItemsList"></ul>
       <p class="hint-text" id="voiceSummaryNothingHint" hidden>No he reconocido ningún dato concreto — no pasa nada, el texto se guarda igualmente en tu reflexión.</p>
       <details class="hint-details">
@@ -121,6 +125,7 @@
         <p class="hint-text" id="voiceSummaryFullTranscript"></p>
       </details>
       <div class="pin-setup-actions">
+        <button type="button" class="secondary-btn" id="voiceSummaryBackBtn">Volver y editar</button>
         <button type="button" class="secondary-btn" id="voiceSummaryApplyBtn">Aplicar</button>
         <button type="button" class="secondary-btn" id="voiceSummaryCancelBtn">Cancelar</button>
       </div>

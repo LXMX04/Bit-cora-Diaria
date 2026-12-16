@@ -2319,6 +2319,33 @@
     return null;
   }
 
+  // Tries each keyword in order and returns the first hit — lets a single tracker
+  // (ejercicio, lectura, meditación) respond to more than one way of saying it
+  // ("gimnasio", "libro") without repeating the negation/window logic per synonym.
+  function extractMinutesNearAny(text, keywords) {
+    for (const kw of keywords) {
+      const min = extractMinutesNear(text, kw);
+      if (min != null) return min;
+    }
+    return null;
+  }
+
+  // A bare-number pattern (e.g. /(\d+)\s*vasos?/g) searched across the whole text, not
+  // just a window after one keyword — the quantity and the unit are one phrase here
+  // ("3 cigarros", "6 vasos de agua"), so matching them together is both simpler and
+  // safer than the proximity approach used for hours/minutes above.
+  function extractCountMatch(text, pattern, decimal) {
+    pattern.lastIndex = 0;
+    let m;
+    while ((m = pattern.exec(text)) !== null) {
+      if (!isNegatedBefore(text, m.index)) {
+        return decimal ? parseFloat(m[1].replace(',', '.')) : parseInt(m[1], 10);
+      }
+      if (!pattern.global) break; // a non-global pattern would loop forever otherwise
+    }
+    return null;
+  }
+
   // Grabs the rest of the clause right after a trigger match (e.g. "cené" → "pasta con
   // tomate") and cuts it off at the next clear sentence/clause boundary so one run-on
   // sentence about the whole day doesn't all land in a single meal's description.
@@ -2326,7 +2353,10 @@
     let rest = text.slice(m.index + m[0].length);
     const cut = rest.search(/[.,;]| y (?:luego|despues|tambien|he|esta)\b/);
     if (cut !== -1) rest = rest.slice(0, cut);
-    rest = rest.trim();
+    // The trigger is often the meal's noun ("de cena"), so what follows still starts
+    // with the verb ("he comido", "tomé") before the actual food — strip that filler
+    // so the field holds "pasta con tomate", not "he comido pasta con tomate".
+    rest = rest.trim().replace(/^(?:he |habia |hubo )?(?:comido|tomado|cenado|desayunado|merendado|comi|tome|tomo|cene|ceno|desayune|desayuno)\s+/, '').trim();
     return rest.length > 0 ? rest : null;
   }
 
@@ -2357,7 +2387,7 @@
     // imprecision the review step exists to catch, not something to over-fit away here.
     const mealMatchers = [
       { id: 'desayuno', label: 'Desayuno', regex: /\bdesayun\w*/ },
-      { id: 'comida', label: 'Comida', regex: /\b(comi|almorc\w*)\b/ },
+      { id: 'comida', label: 'Comida', regex: /\b(comi|comida|almorc\w*)\b/ },
       { id: 'cena', label: 'Cena', regex: /\b(cene|ceno|cena)\b/ }
     ];
     mealMatchers.forEach((meal) => {
@@ -2368,16 +2398,37 @@
     });
 
     if (workoutsEnabled()) {
-      const min = extractMinutesNear(text, 'entren') ?? extractMinutesNear(text, 'ejercicio');
+      const min = extractMinutesNearAny(text, ['entren', 'ejercicio', 'gimnasio', 'deporte']);
       if (min != null) items.push({ kind: 'workoutMin', label: 'Ejercicio', unit: 'min', value: min, checked: true });
     }
     if (lecturaEnabled()) {
-      const min = extractMinutesNear(text, 'lei') ?? extractMinutesNear(text, 'lectura');
+      const min = extractMinutesNearAny(text, ['lei', 'lectura', 'libro']);
       if (min != null) items.push({ kind: 'readingMin', label: 'Lectura', unit: 'min', value: min, checked: true });
     }
     if (meditacionEnabled()) {
-      const min = extractMinutesNear(text, 'medit');
+      const min = extractMinutesNearAny(text, ['medit', 'mindfulness']);
       if (min != null) items.push({ kind: 'meditationMin', label: 'Meditación', unit: 'min', value: min, checked: true });
+    }
+
+    if (aguaEnabled()) {
+      const vasos = extractCountMatch(text, /(\d+)\s*vasos?(?:\s*de\s*agua)?/g);
+      if (vasos != null) items.push({ kind: 'agua', label: 'Agua', unit: 'vasos', value: vasos, checked: true });
+    }
+    if (consumoEnabled()) {
+      const cigs = extractCountMatch(text, /(\d+)\s*cigarr\w*/g);
+      if (cigs != null) items.push({ kind: 'cigarettes', label: 'Cigarros', unit: '', value: cigs, checked: true });
+      if (jointsEnabled()) {
+        const joints = extractCountMatch(text, /(\d+)\s*(?:porros?|canutos?|joints?)/g);
+        if (joints != null) items.push({ kind: 'joints', label: 'Joints', unit: '', value: joints, checked: true });
+      }
+    }
+    // Weight only matches with an explicit unit ("70 kilos", not a bare "70") — "peso"
+    // on its own is too ambiguous a word (it also just means "weight/burden" in other
+    // contexts) to trust without one, and this field is sensitive enough to prefer
+    // missing it over guessing wrong.
+    if (pesoEnabled()) {
+      const weight = extractCountMatch(text, /(\d+(?:[.,]\d+)?)\s*kil\w*/g, true);
+      if (weight != null) items.push({ kind: 'weight', label: 'Peso', unit: 'kg', value: weight, checked: true });
     }
 
     return items;
@@ -2391,6 +2442,10 @@
       case 'workoutMin': entry.workout = entry.workout || { durationMin: 0, exercises: {}, templateId: '' }; entry.workout.durationMin = item.value; break;
       case 'readingMin': entry.readingMin = item.value; break;
       case 'meditationMin': entry.meditationMin = item.value; break;
+      case 'agua': entry.agua = item.value; break;
+      case 'cigarettes': entry.cigarettes = item.value; break;
+      case 'joints': entry.joints = item.value; break;
+      case 'weight': entry.weight = item.value; break;
     }
   }
 
@@ -2404,14 +2459,20 @@
       case 'workoutMin': return (entry.workout && entry.workout.durationMin) ? `${entry.workout.durationMin} min` : null;
       case 'readingMin': return entry.readingMin ? `${entry.readingMin} min` : null;
       case 'meditationMin': return entry.meditationMin ? `${entry.meditationMin} min` : null;
+      case 'agua': return entry.agua ? `${entry.agua} vasos` : null;
+      case 'cigarettes': return entry.cigarettes ? `${entry.cigarettes} cigarros` : null;
+      case 'joints': return entry.joints ? `${entry.joints} joints` : null;
+      case 'weight': return entry.weight != null ? `${entry.weight} kg` : null;
       default: return null; // 'task': re-checking an already-true habit loses nothing
     }
   }
 
+  const VOICE_SUMMARY_NUMERIC_STEP = { sleepHours: '0.5', weight: '0.1' };
+
   function voiceSummaryItemHtml(item, index) {
     const valueField = (item.kind === 'meal')
       ? `<input type="text" class="voice-summary-item-value voice-summary-item-text-value" data-vs-value="${index}" value="${escapeHtml(item.value)}" />`
-      : (item.unit ? `<input type="number" class="voice-summary-item-value" data-vs-value="${index}" value="${item.value}" min="0" step="${item.kind === 'sleepHours' ? '0.5' : '1'}" /><span class="hint-text">${item.unit}</span>` : '');
+      : (item.unit !== undefined ? `<input type="number" class="voice-summary-item-value" data-vs-value="${index}" value="${item.value}" min="0" step="${VOICE_SUMMARY_NUMERIC_STEP[item.kind] || '1'}" /><span class="hint-text">${item.unit}</span>` : '');
     const existingNote = item.existing
       ? `<p class="hint-text hint-warning voice-summary-existing-note">Ya tienes "${escapeHtml(String(item.existing))}" guardado hoy — se reemplazará si aplicas esto.</p>`
       : '';
@@ -2440,6 +2501,9 @@
   const voiceSummaryFullTranscript = document.getElementById('voiceSummaryFullTranscript');
   const voiceSummaryApplyBtn = document.getElementById('voiceSummaryApplyBtn');
   const voiceSummaryCancelBtn = document.getElementById('voiceSummaryCancelBtn');
+  const voiceSummaryBackBtn = document.getElementById('voiceSummaryBackBtn');
+  const voiceSummaryMarkAllBtn = document.getElementById('voiceSummaryMarkAllBtn');
+  const voiceSummaryUnmarkAllBtn = document.getElementById('voiceSummaryUnmarkAllBtn');
 
   // Reassigned below when the browser actually supports speech recognition — kept as a
   // no-op otherwise so the Ajustes toggle can always call it safely either way.
@@ -2466,7 +2530,12 @@
         if (e.results[i].isFinal) vsFinalTranscript += `${e.results[i][0].transcript} `;
         else interim += e.results[i][0].transcript;
       }
-      voiceSummaryTranscriptEl.textContent = (vsFinalTranscript + interim).trim();
+      voiceSummaryTranscriptEl.value = (vsFinalTranscript + interim).trim();
+    });
+    voiceSummaryTranscriptEl.addEventListener('input', () => {
+      // The user edited the text by hand — treat it as the new base transcript so
+      // resuming the mic appends after their edit instead of overwriting it.
+      vsFinalTranscript = voiceSummaryTranscriptEl.value;
     });
     vsRecognition.addEventListener('end', () => {
       vsListening = false;
@@ -2483,7 +2552,7 @@
     function openVoiceSummary() {
       vsFinalTranscript = '';
       vsItems = [];
-      voiceSummaryTranscriptEl.textContent = '';
+      voiceSummaryTranscriptEl.value = '';
       voiceSummaryDoneBtn.hidden = true;
       voiceSummaryApplyBtn.disabled = false;
       voiceSummaryMicHint.textContent = 'Toca para empezar a grabar';
@@ -2513,7 +2582,8 @@
 
     voiceSummaryDoneBtn.addEventListener('click', () => {
       if (vsListening) vsRecognition.stop();
-      const transcript = vsFinalTranscript.trim();
+      const transcript = voiceSummaryTranscriptEl.value.trim();
+      vsFinalTranscript = transcript;
       vsItems = parseVoiceSummary(transcript);
       // Read-only lookup — never ensureEntry() here, since merely opening the review
       // shouldn't materialize (and risk later persisting) an empty entry for today.
@@ -2565,6 +2635,20 @@
     });
 
     voiceSummaryCancelBtn.addEventListener('click', closeVoiceSummary);
+
+    voiceSummaryBackBtn.addEventListener('click', () => {
+      voiceSummaryReviewView.hidden = true;
+      voiceSummaryRecordView.hidden = false;
+      voiceSummaryDoneBtn.hidden = !voiceSummaryTranscriptEl.value.trim();
+      voiceSummaryMicHint.textContent = 'Toca para seguir grabando, o "Listo" para analizar.';
+    });
+
+    function setAllVoiceSummaryChecks(checked) {
+      vsItems.forEach((item) => { item.checked = checked; });
+      voiceSummaryItemsList.querySelectorAll('[data-vs-check]').forEach((input) => { input.checked = checked; });
+    }
+    voiceSummaryMarkAllBtn.addEventListener('click', () => setAllVoiceSummaryChecks(true));
+    voiceSummaryUnmarkAllBtn.addEventListener('click', () => setAllVoiceSummaryChecks(false));
   }
 
   function goalDueLabel(dueDate) {
