@@ -80,6 +80,7 @@
       reflectionTagsEnabled: true,
       surpriseMeEnabled: true,
       wrappedDeltasEnabled: true,
+      voiceSummaryEnabled: true,
       books: [],
       pinEnabled: false,
       pinHash: null,
@@ -230,6 +231,9 @@
       }
       if (typeof parsed.settings.wrappedDeltasEnabled !== 'boolean') {
         parsed.settings.wrappedDeltasEnabled = true;
+      }
+      if (typeof parsed.settings.voiceSummaryEnabled !== 'boolean') {
+        parsed.settings.voiceSummaryEnabled = true;
       }
       if (typeof parsed.settings.tracksSupplements !== 'boolean') {
         parsed.settings.tracksSupplements = false;
@@ -809,6 +813,10 @@
 
   function wrappedDeltasEnabled() {
     return store.settings.wrappedDeltasEnabled !== false;
+  }
+
+  function voiceSummaryEnabled() {
+    return store.settings.voiceSummaryEnabled !== false;
   }
 
   function supplementsEnabled() {
@@ -2251,6 +2259,247 @@
         // Already started or mic permission denied — ignore, button state stays off.
       }
     });
+  }
+
+  /* ============ Resumen de hoy por voz ============ */
+  // There's no backend and no LLM call here — this is plain keyword/regex matching
+  // over the transcript the Web Speech API already produces, not real language
+  // understanding. It will miss phrasings it doesn't anticipate. That's exactly why
+  // nothing gets written to the entry without the review step: the raw transcript
+  // always lands in the reflection regardless, so a missed match never loses anything,
+  // and a wrong match gets caught before it's saved, not after.
+  function normalizeForMatch(text) {
+    return text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  }
+
+  function extractHoursNear(text, keyword) {
+    const idx = text.indexOf(keyword);
+    if (idx === -1) return null;
+    const windowText = text.slice(idx, idx + 35);
+    const m = windowText.match(/(\d+)(?:[.,](\d+))?\s*horas?\s*(y\s*media)?/);
+    if (!m) return null;
+    let value = parseInt(m[1], 10);
+    if (m[2]) value += parseInt(m[2], 10) / 10;
+    else if (m[3]) value += 0.5;
+    return value;
+  }
+
+  function extractMinutesNear(text, keyword) {
+    const idx = text.indexOf(keyword);
+    if (idx === -1) return null;
+    const windowText = text.slice(idx, idx + 40);
+    const m = windowText.match(/(\d+)\s*min/);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  // Grabs the rest of the clause right after a trigger word (e.g. "cené" → "pasta con
+  // tomate") and cuts it off at the next clear sentence/clause boundary so one run-on
+  // sentence about the whole day doesn't all land in a single meal's description.
+  function extractClauseAfter(text, regex) {
+    const m = regex.exec(text);
+    if (!m) return null;
+    let rest = text.slice(m.index + m[0].length);
+    const cut = rest.search(/[.,;]| y (?:luego|despues|tambien|he|esta)\b/);
+    if (cut !== -1) rest = rest.slice(0, cut);
+    rest = rest.trim();
+    return rest.length > 0 ? rest : null;
+  }
+
+  function parseVoiceSummary(rawTranscript) {
+    const text = normalizeForMatch(rawTranscript);
+    const items = [];
+
+    store.settings.dailyTasks.forEach((t) => {
+      const label = normalizeForMatch(t.label).trim();
+      if (label && text.includes(label)) {
+        items.push({ kind: 'task', id: t.id, label: t.label, checked: true });
+      }
+    });
+
+    if (suenoEnabled()) {
+      const hours = extractHoursNear(text, 'dormi');
+      if (hours != null) {
+        items.push({ kind: 'sleepHours', label: 'Sueño', unit: 'h', value: hours, checked: true });
+      }
+    }
+
+    const mealMatchers = [
+      { id: 'desayuno', label: 'Desayuno', regex: /\bdesayun\w*/ },
+      { id: 'comida', label: 'Comida', regex: /\b(comi|almorc\w*)\b/ },
+      { id: 'cena', label: 'Cena', regex: /\b(cene|cena)\b/ }
+    ];
+    mealMatchers.forEach((meal) => {
+      const desc = extractClauseAfter(text, meal.regex);
+      if (desc) items.push({ kind: 'meal', id: meal.id, label: meal.label, value: desc, checked: true });
+    });
+
+    if (workoutsEnabled()) {
+      const min = extractMinutesNear(text, 'entren') != null ? extractMinutesNear(text, 'entren') : extractMinutesNear(text, 'ejercicio');
+      if (min != null) items.push({ kind: 'workoutMin', label: 'Ejercicio', unit: 'min', value: min, checked: true });
+    }
+    if (lecturaEnabled()) {
+      const min = extractMinutesNear(text, 'lei') != null ? extractMinutesNear(text, 'lei') : extractMinutesNear(text, 'lectura');
+      if (min != null) items.push({ kind: 'readingMin', label: 'Lectura', unit: 'min', value: min, checked: true });
+    }
+    if (meditacionEnabled()) {
+      const min = extractMinutesNear(text, 'medit');
+      if (min != null) items.push({ kind: 'meditationMin', label: 'Meditación', unit: 'min', value: min, checked: true });
+    }
+
+    return items;
+  }
+
+  function applyVoiceSummaryItem(entry, item) {
+    switch (item.kind) {
+      case 'task': entry[item.id] = true; break;
+      case 'sleepHours': entry.sleepHours = item.value; break;
+      case 'meal': entry.meals[item.id].desc = item.value; break;
+      case 'workoutMin': entry.workout = entry.workout || { durationMin: 0, exercises: {}, templateId: '' }; entry.workout.durationMin = item.value; break;
+      case 'readingMin': entry.readingMin = item.value; break;
+      case 'meditationMin': entry.meditationMin = item.value; break;
+    }
+  }
+
+  function voiceSummaryItemHtml(item, index) {
+    const valueField = (item.kind === 'meal')
+      ? `<input type="text" class="voice-summary-item-value voice-summary-item-text-value" data-vs-value="${index}" value="${escapeHtml(item.value)}" />`
+      : (item.unit ? `<input type="number" class="voice-summary-item-value" data-vs-value="${index}" value="${item.value}" min="0" step="${item.kind === 'sleepHours' ? '0.5' : '1'}" /><span class="hint-text">${item.unit}</span>` : '');
+    return `
+      <li class="voice-summary-item">
+        <label class="voice-summary-item-label">
+          <input type="checkbox" data-vs-check="${index}" ${item.checked ? 'checked' : ''} />
+          <span>${escapeHtml(item.label)}</span>
+        </label>
+        ${valueField}
+      </li>`;
+  }
+
+  const voiceSummaryOpenBtn = document.getElementById('voiceSummaryOpenBtn');
+  const voiceSummaryOverlay = document.getElementById('voiceSummaryOverlay');
+  const voiceSummaryCloseBtn = document.getElementById('voiceSummaryCloseBtn');
+  const voiceSummaryRecordView = document.getElementById('voiceSummaryRecordView');
+  const voiceSummaryReviewView = document.getElementById('voiceSummaryReviewView');
+  const voiceSummaryMicBtn = document.getElementById('voiceSummaryMicBtn');
+  const voiceSummaryMicHint = document.getElementById('voiceSummaryMicHint');
+  const voiceSummaryTranscriptEl = document.getElementById('voiceSummaryTranscript');
+  const voiceSummaryDoneBtn = document.getElementById('voiceSummaryDoneBtn');
+  const voiceSummaryItemsList = document.getElementById('voiceSummaryItemsList');
+  const voiceSummaryNothingHint = document.getElementById('voiceSummaryNothingHint');
+  const voiceSummaryFullTranscript = document.getElementById('voiceSummaryFullTranscript');
+  const voiceSummaryApplyBtn = document.getElementById('voiceSummaryApplyBtn');
+  const voiceSummaryCancelBtn = document.getElementById('voiceSummaryCancelBtn');
+
+  // Reassigned below when the browser actually supports speech recognition — kept as a
+  // no-op otherwise so the Ajustes toggle can always call it safely either way.
+  let updateVoiceSummaryBtnVisibility = () => {};
+
+  const VoiceSummaryRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (VoiceSummaryRecognitionCtor) {
+    let vsListening = false;
+    let vsFinalTranscript = '';
+    let vsItems = [];
+    const vsRecognition = new VoiceSummaryRecognitionCtor();
+    vsRecognition.lang = 'es-ES';
+    vsRecognition.continuous = true;
+    vsRecognition.interimResults = true;
+
+    updateVoiceSummaryBtnVisibility = () => {
+      voiceSummaryOpenBtn.hidden = !voiceSummaryEnabled();
+    };
+    updateVoiceSummaryBtnVisibility();
+
+    vsRecognition.addEventListener('result', (e) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) vsFinalTranscript += `${e.results[i][0].transcript} `;
+        else interim += e.results[i][0].transcript;
+      }
+      voiceSummaryTranscriptEl.textContent = (vsFinalTranscript + interim).trim();
+    });
+    vsRecognition.addEventListener('end', () => {
+      vsListening = false;
+      voiceSummaryMicBtn.classList.remove('is-listening');
+      if (vsFinalTranscript.trim()) voiceSummaryDoneBtn.hidden = false;
+      voiceSummaryMicHint.textContent = vsFinalTranscript.trim() ? 'Toca para seguir grabando, o "Listo" para analizar.' : 'Toca para empezar a grabar';
+    });
+    vsRecognition.addEventListener('error', () => {
+      vsListening = false;
+      voiceSummaryMicBtn.classList.remove('is-listening');
+      voiceSummaryMicHint.textContent = 'No se ha podido acceder al micrófono.';
+    });
+
+    function openVoiceSummary() {
+      vsFinalTranscript = '';
+      vsItems = [];
+      voiceSummaryTranscriptEl.textContent = '';
+      voiceSummaryDoneBtn.hidden = true;
+      voiceSummaryMicHint.textContent = 'Toca para empezar a grabar';
+      voiceSummaryRecordView.hidden = false;
+      voiceSummaryReviewView.hidden = true;
+      voiceSummaryOverlay.hidden = false;
+    }
+    function closeVoiceSummary() {
+      if (vsListening) vsRecognition.stop();
+      voiceSummaryOverlay.hidden = true;
+    }
+
+    voiceSummaryOpenBtn.addEventListener('click', openVoiceSummary);
+    voiceSummaryCloseBtn.addEventListener('click', closeVoiceSummary);
+
+    voiceSummaryMicBtn.addEventListener('click', () => {
+      if (vsListening) { vsRecognition.stop(); return; }
+      try {
+        vsRecognition.start();
+        vsListening = true;
+        voiceSummaryMicBtn.classList.add('is-listening');
+        voiceSummaryMicHint.textContent = 'Escuchando… toca de nuevo para pausar.';
+      } catch (e) {
+        // Already started, or mic permission denied.
+      }
+    });
+
+    voiceSummaryDoneBtn.addEventListener('click', () => {
+      if (vsListening) vsRecognition.stop();
+      const transcript = vsFinalTranscript.trim();
+      vsItems = parseVoiceSummary(transcript);
+      voiceSummaryItemsList.innerHTML = vsItems.map((item, i) => voiceSummaryItemHtml(item, i)).join('');
+      voiceSummaryNothingHint.hidden = vsItems.length > 0;
+      voiceSummaryFullTranscript.textContent = transcript || '(sin texto reconocido)';
+      voiceSummaryRecordView.hidden = true;
+      voiceSummaryReviewView.hidden = false;
+    });
+
+    voiceSummaryItemsList.addEventListener('change', (e) => {
+      const checkInput = e.target.closest('[data-vs-check]');
+      if (checkInput) {
+        vsItems[parseInt(checkInput.dataset.vsCheck, 10)].checked = checkInput.checked;
+        return;
+      }
+      const valueInput = e.target.closest('[data-vs-value]');
+      if (valueInput) {
+        const item = vsItems[parseInt(valueInput.dataset.vsValue, 10)];
+        item.value = (item.kind === 'meal') ? valueInput.value : parseFloat(valueInput.value) || 0;
+      }
+    });
+
+    voiceSummaryApplyBtn.addEventListener('click', () => {
+      const key = dateKey(currentDate);
+      const entry = ensureEntry(key);
+      const transcript = vsFinalTranscript.trim();
+      if (transcript) {
+        const current = reflectionInput.value;
+        const needsSpace = current && !/\s$/.test(current);
+        entry.reflection = `${current}${needsSpace ? ' ' : ''}${transcript}`;
+        reflectionInput.value = entry.reflection;
+      }
+      vsItems.filter((item) => item.checked).forEach((item) => applyVoiceSummaryItem(entry, item));
+      saveStore();
+      renderHoy();
+      voiceSummaryOverlay.hidden = true;
+      showSettingsToast('Resumen aplicado');
+    });
+
+    voiceSummaryCancelBtn.addEventListener('click', closeVoiceSummary);
   }
 
   function goalDueLabel(dueDate) {
@@ -6895,6 +7144,14 @@
     store.settings.wrappedDeltasEnabled = wrappedDeltasToggle.checked;
     saveStore();
     if (activeTab === 'stats') renderStats();
+  });
+
+  const voiceSummaryToggle = document.getElementById('voiceSummaryToggle');
+  voiceSummaryToggle.checked = voiceSummaryEnabled();
+  voiceSummaryToggle.addEventListener('change', () => {
+    store.settings.voiceSummaryEnabled = voiceSummaryToggle.checked;
+    saveStore();
+    updateVoiceSummaryBtnVisibility();
   });
 
   /* ---- Libros ---- */

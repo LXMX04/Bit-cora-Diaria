@@ -330,6 +330,117 @@
   font-size: 13px;
   text-decoration: underline;
 }
+.voice-summary-open-btn {
+  margin-top: 10px;
+  width: 100%;
+}
+.voice-summary-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+.voice-summary-overlay[hidden] { display: none; }
+.voice-summary-topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.voice-summary-title {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 600;
+  margin: 0;
+  color: var(--text);
+}
+.voice-summary-topbar .story-icon-btn {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+.voice-summary-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  max-width: 480px;
+  margin: 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+}
+.voice-summary-mic-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: 18px 0;
+}
+.voice-summary-mic-btn {
+  width: 76px;
+  height: 76px;
+}
+.voice-summary-mic-btn.is-listening {
+  background: var(--claret);
+  border-color: var(--claret);
+  color: #fff;
+  animation: voiceSummaryPulse 1.4s ease-in-out infinite;
+}
+@keyframes voiceSummaryPulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--claret) 35%, transparent); }
+  50% { box-shadow: 0 0 0 10px transparent; }
+}
+.voice-summary-transcript {
+  min-height: 48px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 14px;
+  color: var(--text);
+  white-space: pre-line;
+}
+.voice-summary-items {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.voice-summary-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.voice-summary-item:first-child {
+  border-top: none;
+}
+.voice-summary-item-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 140px;
+}
+.voice-summary-item-value {
+  flex: 1;
+  min-width: 90px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 6px 10px;
+  font-size: 13.5px;
+  font-family: inherit;
+}
+.voice-summary-item-text-value {
+  flex: 1 1 100%;
+}
 .pin-setup-actions {
   display: flex;
   gap: 8px;
