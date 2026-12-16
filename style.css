@@ -441,6 +441,10 @@
 .voice-summary-item-text-value {
   flex: 1 1 100%;
 }
+.voice-summary-existing-note {
+  flex: 1 1 100%;
+  margin: 2px 0 0;
+}
 .pin-setup-actions {
   display: flex;
   gap: 8px;

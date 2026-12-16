@@ -2272,32 +2272,57 @@
     return text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   }
 
+  // All keyword occurrences, not just the first — text.indexOf() alone would anchor on
+  // whichever one happens to come first in the transcript (e.g. "dormir" earlier in the
+  // sentence, before the intended "dormí 7 horas" later on) and silently miss the real
+  // one if the window from that first hit never reaches a number.
+  function findAllOccurrences(text, keyword) {
+    const indices = [];
+    let from = 0;
+    for (let idx = text.indexOf(keyword, from); idx !== -1; idx = text.indexOf(keyword, from)) {
+      indices.push(idx);
+      from = idx + keyword.length;
+    }
+    return indices;
+  }
+
+  // Broad on purpose: a false "this is negated" only means a real habit/value goes
+  // undetected (falls back to the reflection text, nothing lost) — a false "this is
+  // NOT negated" would mark something done that the person explicitly said they
+  // didn't do, which is the worse failure mode for a health/habit tracker.
+  function isNegatedBefore(text, idx) {
+    const before = text.slice(Math.max(0, idx - 20), idx);
+    return /\b(no|nada de|ni|tampoco|sin)\b/.test(before);
+  }
+
   function extractHoursNear(text, keyword) {
-    const idx = text.indexOf(keyword);
-    if (idx === -1) return null;
-    const windowText = text.slice(idx, idx + 35);
-    const m = windowText.match(/(\d+)(?:[.,](\d+))?\s*horas?\s*(y\s*media)?/);
-    if (!m) return null;
-    let value = parseInt(m[1], 10);
-    if (m[2]) value += parseInt(m[2], 10) / 10;
-    else if (m[3]) value += 0.5;
-    return value;
+    for (const idx of findAllOccurrences(text, keyword)) {
+      if (isNegatedBefore(text, idx)) continue;
+      const windowText = text.slice(idx, idx + 35);
+      const m = windowText.match(/(\d+)(?:[.,](\d+))?\s*horas?\s*(y\s*media)?/);
+      if (!m) continue;
+      let value = parseInt(m[1], 10);
+      if (m[2]) value += parseInt(m[2], 10) / 10;
+      else if (m[3]) value += 0.5;
+      return value;
+    }
+    return null;
   }
 
   function extractMinutesNear(text, keyword) {
-    const idx = text.indexOf(keyword);
-    if (idx === -1) return null;
-    const windowText = text.slice(idx, idx + 40);
-    const m = windowText.match(/(\d+)\s*min/);
-    return m ? parseInt(m[1], 10) : null;
+    for (const idx of findAllOccurrences(text, keyword)) {
+      if (isNegatedBefore(text, idx)) continue;
+      const windowText = text.slice(idx, idx + 40);
+      const m = windowText.match(/(\d+)\s*min/);
+      if (m) return parseInt(m[1], 10);
+    }
+    return null;
   }
 
-  // Grabs the rest of the clause right after a trigger word (e.g. "cené" → "pasta con
+  // Grabs the rest of the clause right after a trigger match (e.g. "cené" → "pasta con
   // tomate") and cuts it off at the next clear sentence/clause boundary so one run-on
   // sentence about the whole day doesn't all land in a single meal's description.
-  function extractClauseAfter(text, regex) {
-    const m = regex.exec(text);
-    if (!m) return null;
+  function clauseAfterMatch(text, m) {
     let rest = text.slice(m.index + m[0].length);
     const cut = rest.search(/[.,;]| y (?:luego|despues|tambien|he|esta)\b/);
     if (cut !== -1) rest = rest.slice(0, cut);
@@ -2311,7 +2336,9 @@
 
     store.settings.dailyTasks.forEach((t) => {
       const label = normalizeForMatch(t.label).trim();
-      if (label && text.includes(label)) {
+      if (!label) return;
+      const idx = text.indexOf(label);
+      if (idx !== -1 && !isNegatedBefore(text, idx)) {
         items.push({ kind: 'task', id: t.id, label: t.label, checked: true });
       }
     });
@@ -2323,22 +2350,29 @@
       }
     }
 
+    // Keeping the bare noun "cena" (not just "cené"/"ceno") is deliberate: "de cena
+    // comí X" / "en la cena hubo X" is how most people actually report a meal, and
+    // dropping it to avoid the rarer false positive ("organizar la cena de fin de
+    // año") would silently miss the common case instead — exactly the kind of
+    // imprecision the review step exists to catch, not something to over-fit away here.
     const mealMatchers = [
       { id: 'desayuno', label: 'Desayuno', regex: /\bdesayun\w*/ },
       { id: 'comida', label: 'Comida', regex: /\b(comi|almorc\w*)\b/ },
-      { id: 'cena', label: 'Cena', regex: /\b(cene|cena)\b/ }
+      { id: 'cena', label: 'Cena', regex: /\b(cene|ceno|cena)\b/ }
     ];
     mealMatchers.forEach((meal) => {
-      const desc = extractClauseAfter(text, meal.regex);
+      const m = meal.regex.exec(text);
+      if (!m || isNegatedBefore(text, m.index)) return;
+      const desc = clauseAfterMatch(text, m);
       if (desc) items.push({ kind: 'meal', id: meal.id, label: meal.label, value: desc, checked: true });
     });
 
     if (workoutsEnabled()) {
-      const min = extractMinutesNear(text, 'entren') != null ? extractMinutesNear(text, 'entren') : extractMinutesNear(text, 'ejercicio');
+      const min = extractMinutesNear(text, 'entren') ?? extractMinutesNear(text, 'ejercicio');
       if (min != null) items.push({ kind: 'workoutMin', label: 'Ejercicio', unit: 'min', value: min, checked: true });
     }
     if (lecturaEnabled()) {
-      const min = extractMinutesNear(text, 'lei') != null ? extractMinutesNear(text, 'lei') : extractMinutesNear(text, 'lectura');
+      const min = extractMinutesNear(text, 'lei') ?? extractMinutesNear(text, 'lectura');
       if (min != null) items.push({ kind: 'readingMin', label: 'Lectura', unit: 'min', value: min, checked: true });
     }
     if (meditacionEnabled()) {
@@ -2360,10 +2394,27 @@
     }
   }
 
+  // Null when the field is empty/unset today — a non-null result means applying this
+  // item would overwrite something already there, which the review list needs to show
+  // instead of silently clobbering it.
+  function voiceSummaryExistingValue(entry, item) {
+    switch (item.kind) {
+      case 'sleepHours': return entry.sleepHours ? `${entry.sleepHours} h` : null;
+      case 'meal': return entry.meals[item.id].desc ? entry.meals[item.id].desc : null;
+      case 'workoutMin': return (entry.workout && entry.workout.durationMin) ? `${entry.workout.durationMin} min` : null;
+      case 'readingMin': return entry.readingMin ? `${entry.readingMin} min` : null;
+      case 'meditationMin': return entry.meditationMin ? `${entry.meditationMin} min` : null;
+      default: return null; // 'task': re-checking an already-true habit loses nothing
+    }
+  }
+
   function voiceSummaryItemHtml(item, index) {
     const valueField = (item.kind === 'meal')
       ? `<input type="text" class="voice-summary-item-value voice-summary-item-text-value" data-vs-value="${index}" value="${escapeHtml(item.value)}" />`
       : (item.unit ? `<input type="number" class="voice-summary-item-value" data-vs-value="${index}" value="${item.value}" min="0" step="${item.kind === 'sleepHours' ? '0.5' : '1'}" /><span class="hint-text">${item.unit}</span>` : '');
+    const existingNote = item.existing
+      ? `<p class="hint-text hint-warning voice-summary-existing-note">Ya tienes "${escapeHtml(String(item.existing))}" guardado hoy — se reemplazará si aplicas esto.</p>`
+      : '';
     return `
       <li class="voice-summary-item">
         <label class="voice-summary-item-label">
@@ -2371,6 +2422,7 @@
           <span>${escapeHtml(item.label)}</span>
         </label>
         ${valueField}
+        ${existingNote}
       </li>`;
   }
 
@@ -2433,6 +2485,7 @@
       vsItems = [];
       voiceSummaryTranscriptEl.textContent = '';
       voiceSummaryDoneBtn.hidden = true;
+      voiceSummaryApplyBtn.disabled = false;
       voiceSummaryMicHint.textContent = 'Toca para empezar a grabar';
       voiceSummaryRecordView.hidden = false;
       voiceSummaryReviewView.hidden = true;
@@ -2462,6 +2515,16 @@
       if (vsListening) vsRecognition.stop();
       const transcript = vsFinalTranscript.trim();
       vsItems = parseVoiceSummary(transcript);
+      // Read-only lookup — never ensureEntry() here, since merely opening the review
+      // shouldn't materialize (and risk later persisting) an empty entry for today.
+      const todayEntry = getEntry(dateKey(currentDate)) || emptyEntry();
+      vsItems.forEach((item) => {
+        const existing = voiceSummaryExistingValue(todayEntry, item);
+        if (existing != null) {
+          item.existing = existing;
+          item.checked = false; // overwriting something already saved needs an explicit opt-in
+        }
+      });
       voiceSummaryItemsList.innerHTML = vsItems.map((item, i) => voiceSummaryItemHtml(item, i)).join('');
       voiceSummaryNothingHint.hidden = vsItems.length > 0;
       voiceSummaryFullTranscript.textContent = transcript || '(sin texto reconocido)';
@@ -2483,6 +2546,8 @@
     });
 
     voiceSummaryApplyBtn.addEventListener('click', () => {
+      if (voiceSummaryApplyBtn.disabled) return; // guards against a double-tap re-running this and duplicating the reflection text
+      voiceSummaryApplyBtn.disabled = true;
       const key = dateKey(currentDate);
       const entry = ensureEntry(key);
       const transcript = vsFinalTranscript.trim();
