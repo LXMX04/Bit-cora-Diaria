@@ -80,6 +80,7 @@
       reflectionTagsEnabled: true,
       surpriseMeEnabled: true,
       wrappedDeltasEnabled: true,
+      voiceSummaryEnabled: true,
       books: [],
       pinEnabled: false,
       pinHash: null,
@@ -230,6 +231,9 @@
       }
       if (typeof parsed.settings.wrappedDeltasEnabled !== 'boolean') {
         parsed.settings.wrappedDeltasEnabled = true;
+      }
+      if (typeof parsed.settings.voiceSummaryEnabled !== 'boolean') {
+        parsed.settings.voiceSummaryEnabled = true;
       }
       if (typeof parsed.settings.tracksSupplements !== 'boolean') {
         parsed.settings.tracksSupplements = false;
@@ -811,6 +815,10 @@
 
   function wrappedDeltasEnabled() {
     return store.settings.wrappedDeltasEnabled !== false;
+  }
+
+  function voiceSummaryEnabled() {
+    return store.settings.voiceSummaryEnabled !== false;
   }
 
   function supplementsEnabled() {
@@ -2411,6 +2419,396 @@
         // Permiso de micrófono denegado u otro error — el botón queda listo para reintentar.
       }
     });
+  }
+
+  /* ============ Resumen de hoy por voz ============ */
+  // There's no backend and no LLM call here — this is plain keyword/regex matching
+  // over the transcript the Web Speech API already produces, not real language
+  // understanding. It will miss phrasings it doesn't anticipate. That's exactly why
+  // nothing gets written to the entry without the review step: the raw transcript
+  // always lands in the reflection regardless, so a missed match never loses anything,
+  // and a wrong match gets caught before it's saved, not after.
+  function normalizeForMatch(text) {
+    return text.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  }
+
+  // All keyword occurrences, not just the first — text.indexOf() alone would anchor on
+  // whichever one happens to come first in the transcript (e.g. "dormir" earlier in the
+  // sentence, before the intended "dormí 7 horas" later on) and silently miss the real
+  // one if the window from that first hit never reaches a number.
+  function findAllOccurrences(text, keyword) {
+    const indices = [];
+    let from = 0;
+    for (let idx = text.indexOf(keyword, from); idx !== -1; idx = text.indexOf(keyword, from)) {
+      indices.push(idx);
+      from = idx + keyword.length;
+    }
+    return indices;
+  }
+
+  // Broad on purpose: a false "this is negated" only means a real habit/value goes
+  // undetected (falls back to the reflection text, nothing lost) — a false "this is
+  // NOT negated" would mark something done that the person explicitly said they
+  // didn't do, which is the worse failure mode for a health/habit tracker.
+  function isNegatedBefore(text, idx) {
+    const before = text.slice(Math.max(0, idx - 20), idx);
+    return /\b(no|nada de|ni|tampoco|sin)\b/.test(before);
+  }
+
+  function extractHoursNear(text, keyword) {
+    for (const idx of findAllOccurrences(text, keyword)) {
+      if (isNegatedBefore(text, idx)) continue;
+      const windowText = text.slice(idx, idx + 35);
+      const m = windowText.match(/(\d+)(?:[.,](\d+))?\s*horas?\s*(y\s*media)?/);
+      if (!m) continue;
+      let value = parseInt(m[1], 10);
+      if (m[2]) value += parseInt(m[2], 10) / 10;
+      else if (m[3]) value += 0.5;
+      return value;
+    }
+    return null;
+  }
+
+  function extractMinutesNear(text, keyword) {
+    for (const idx of findAllOccurrences(text, keyword)) {
+      if (isNegatedBefore(text, idx)) continue;
+      const windowText = text.slice(idx, idx + 40);
+      const m = windowText.match(/(\d+)\s*min/);
+      if (m) return parseInt(m[1], 10);
+    }
+    return null;
+  }
+
+  // Tries each keyword in order and returns the first hit — lets a single tracker
+  // (ejercicio, lectura, meditación) respond to more than one way of saying it
+  // ("gimnasio", "libro") without repeating the negation/window logic per synonym.
+  function extractMinutesNearAny(text, keywords) {
+    for (const kw of keywords) {
+      const min = extractMinutesNear(text, kw);
+      if (min != null) return min;
+    }
+    return null;
+  }
+
+  // A bare-number pattern (e.g. /(\d+)\s*vasos?/g) searched across the whole text, not
+  // just a window after one keyword — the quantity and the unit are one phrase here
+  // ("3 cigarros", "6 vasos de agua"), so matching them together is both simpler and
+  // safer than the proximity approach used for hours/minutes above.
+  function extractCountMatch(text, pattern, decimal) {
+    pattern.lastIndex = 0;
+    let m;
+    while ((m = pattern.exec(text)) !== null) {
+      if (!isNegatedBefore(text, m.index)) {
+        return decimal ? parseFloat(m[1].replace(',', '.')) : parseInt(m[1], 10);
+      }
+      if (!pattern.global) break; // a non-global pattern would loop forever otherwise
+    }
+    return null;
+  }
+
+  // Grabs the rest of the clause right after a trigger match (e.g. "cené" → "pasta con
+  // tomate") and cuts it off at the next clear sentence/clause boundary so one run-on
+  // sentence about the whole day doesn't all land in a single meal's description.
+  function clauseAfterMatch(text, m) {
+    let rest = text.slice(m.index + m[0].length);
+    const cut = rest.search(/[.,;]| y (?:luego|despues|tambien|he|esta)\b/);
+    if (cut !== -1) rest = rest.slice(0, cut);
+    // The trigger is often the meal's noun ("de cena"), so what follows still starts
+    // with the verb ("he comido", "tomé") before the actual food — strip that filler
+    // so the field holds "pasta con tomate", not "he comido pasta con tomate".
+    rest = rest.trim().replace(/^(?:he |habia |hubo )?(?:comido|tomado|cenado|desayunado|merendado|comi|tome|tomo|cene|ceno|desayune|desayuno)\s+/, '').trim();
+    return rest.length > 0 ? rest : null;
+  }
+
+  function parseVoiceSummary(rawTranscript) {
+    const text = normalizeForMatch(rawTranscript);
+    const items = [];
+
+    store.settings.dailyTasks.forEach((t) => {
+      const label = normalizeForMatch(t.label).trim();
+      if (!label) return;
+      const idx = text.indexOf(label);
+      if (idx !== -1 && !isNegatedBefore(text, idx)) {
+        items.push({ kind: 'task', id: t.id, label: t.label, checked: true });
+      }
+    });
+
+    if (suenoEnabled()) {
+      const hours = extractHoursNear(text, 'dormi');
+      if (hours != null) {
+        items.push({ kind: 'sleepHours', label: 'Sueño', unit: 'h', value: hours, checked: true });
+      }
+    }
+
+    // Keeping the bare noun "cena" (not just "cené"/"ceno") is deliberate: "de cena
+    // comí X" / "en la cena hubo X" is how most people actually report a meal, and
+    // dropping it to avoid the rarer false positive ("organizar la cena de fin de
+    // año") would silently miss the common case instead — exactly the kind of
+    // imprecision the review step exists to catch, not something to over-fit away here.
+    const mealMatchers = [
+      { id: 'desayuno', label: 'Desayuno', regex: /\bdesayun\w*/ },
+      { id: 'comida', label: 'Comida', regex: /\b(comi|comida|almorc\w*)\b/ },
+      { id: 'cena', label: 'Cena', regex: /\b(cene|ceno|cena)\b/ }
+    ];
+    mealMatchers.forEach((meal) => {
+      const m = meal.regex.exec(text);
+      if (!m || isNegatedBefore(text, m.index)) return;
+      const desc = clauseAfterMatch(text, m);
+      if (desc) items.push({ kind: 'meal', id: meal.id, label: meal.label, value: desc, checked: true });
+    });
+
+    if (workoutsEnabled()) {
+      const min = extractMinutesNearAny(text, ['entren', 'ejercicio', 'gimnasio', 'deporte']);
+      if (min != null) items.push({ kind: 'workoutMin', label: 'Ejercicio', unit: 'min', value: min, checked: true });
+    }
+    if (lecturaEnabled()) {
+      const min = extractMinutesNearAny(text, ['lei', 'lectura', 'libro']);
+      if (min != null) items.push({ kind: 'readingMin', label: 'Lectura', unit: 'min', value: min, checked: true });
+    }
+    if (meditacionEnabled()) {
+      const min = extractMinutesNearAny(text, ['medit', 'mindfulness']);
+      if (min != null) items.push({ kind: 'meditationMin', label: 'Meditación', unit: 'min', value: min, checked: true });
+    }
+
+    if (aguaEnabled()) {
+      const vasos = extractCountMatch(text, /(\d+)\s*vasos?(?:\s*de\s*agua)?/g);
+      if (vasos != null) items.push({ kind: 'agua', label: 'Agua', unit: 'vasos', value: vasos, checked: true });
+    }
+    if (consumoEnabled()) {
+      const cigs = extractCountMatch(text, /(\d+)\s*cigarr\w*/g);
+      if (cigs != null) items.push({ kind: 'cigarettes', label: 'Cigarros', unit: '', value: cigs, checked: true });
+      if (jointsEnabled()) {
+        const joints = extractCountMatch(text, /(\d+)\s*(?:porros?|canutos?|joints?)/g);
+        if (joints != null) items.push({ kind: 'joints', label: 'Joints', unit: '', value: joints, checked: true });
+      }
+    }
+    // Weight only matches with an explicit unit ("70 kilos", not a bare "70") — "peso"
+    // on its own is too ambiguous a word (it also just means "weight/burden" in other
+    // contexts) to trust without one, and this field is sensitive enough to prefer
+    // missing it over guessing wrong.
+    if (pesoEnabled()) {
+      const weight = extractCountMatch(text, /(\d+(?:[.,]\d+)?)\s*kil\w*/g, true);
+      if (weight != null) items.push({ kind: 'weight', label: 'Peso', unit: 'kg', value: weight, checked: true });
+    }
+
+    return items;
+  }
+
+  function applyVoiceSummaryItem(entry, item) {
+    switch (item.kind) {
+      case 'task': entry[item.id] = true; break;
+      case 'sleepHours': entry.sleepHours = item.value; break;
+      case 'meal': entry.meals[item.id].desc = item.value; break;
+      case 'workoutMin': entry.workout = entry.workout || { durationMin: 0, exercises: {}, templateId: '' }; entry.workout.durationMin = item.value; break;
+      case 'readingMin': entry.readingMin = item.value; break;
+      case 'meditationMin': entry.meditationMin = item.value; break;
+      case 'agua': entry.agua = item.value; break;
+      case 'cigarettes': entry.cigarettes = item.value; break;
+      case 'joints': entry.joints = item.value; break;
+      case 'weight': entry.weight = item.value; break;
+    }
+  }
+
+  // Null when the field is empty/unset today — a non-null result means applying this
+  // item would overwrite something already there, which the review list needs to show
+  // instead of silently clobbering it.
+  function voiceSummaryExistingValue(entry, item) {
+    switch (item.kind) {
+      case 'sleepHours': return entry.sleepHours ? `${entry.sleepHours} h` : null;
+      case 'meal': return entry.meals[item.id].desc ? entry.meals[item.id].desc : null;
+      case 'workoutMin': return (entry.workout && entry.workout.durationMin) ? `${entry.workout.durationMin} min` : null;
+      case 'readingMin': return entry.readingMin ? `${entry.readingMin} min` : null;
+      case 'meditationMin': return entry.meditationMin ? `${entry.meditationMin} min` : null;
+      case 'agua': return entry.agua ? `${entry.agua} vasos` : null;
+      case 'cigarettes': return entry.cigarettes ? `${entry.cigarettes} cigarros` : null;
+      case 'joints': return entry.joints ? `${entry.joints} joints` : null;
+      case 'weight': return entry.weight != null ? `${entry.weight} kg` : null;
+      default: return null; // 'task': re-checking an already-true habit loses nothing
+    }
+  }
+
+  const VOICE_SUMMARY_NUMERIC_STEP = { sleepHours: '0.5', weight: '0.1' };
+
+  function voiceSummaryItemHtml(item, index) {
+    const valueField = (item.kind === 'meal')
+      ? `<input type="text" class="voice-summary-item-value voice-summary-item-text-value" data-vs-value="${index}" value="${escapeHtml(item.value)}" />`
+      : (item.unit !== undefined ? `<input type="number" class="voice-summary-item-value" data-vs-value="${index}" value="${item.value}" min="0" step="${VOICE_SUMMARY_NUMERIC_STEP[item.kind] || '1'}" /><span class="hint-text">${item.unit}</span>` : '');
+    const existingNote = item.existing
+      ? `<p class="hint-text hint-warning voice-summary-existing-note">Ya tienes "${escapeHtml(String(item.existing))}" guardado hoy — se reemplazará si aplicas esto.</p>`
+      : '';
+    return `
+      <li class="voice-summary-item">
+        <label class="voice-summary-item-label">
+          <input type="checkbox" data-vs-check="${index}" ${item.checked ? 'checked' : ''} />
+          <span>${escapeHtml(item.label)}</span>
+        </label>
+        ${valueField}
+        ${existingNote}
+      </li>`;
+  }
+
+  const voiceSummaryOpenBtn = document.getElementById('voiceSummaryOpenBtn');
+  const voiceSummaryOverlay = document.getElementById('voiceSummaryOverlay');
+  const voiceSummaryCloseBtn = document.getElementById('voiceSummaryCloseBtn');
+  const voiceSummaryRecordView = document.getElementById('voiceSummaryRecordView');
+  const voiceSummaryReviewView = document.getElementById('voiceSummaryReviewView');
+  const voiceSummaryMicBtn = document.getElementById('voiceSummaryMicBtn');
+  const voiceSummaryMicHint = document.getElementById('voiceSummaryMicHint');
+  const voiceSummaryTranscriptEl = document.getElementById('voiceSummaryTranscript');
+  const voiceSummaryDoneBtn = document.getElementById('voiceSummaryDoneBtn');
+  const voiceSummaryItemsList = document.getElementById('voiceSummaryItemsList');
+  const voiceSummaryNothingHint = document.getElementById('voiceSummaryNothingHint');
+  const voiceSummaryFullTranscript = document.getElementById('voiceSummaryFullTranscript');
+  const voiceSummaryApplyBtn = document.getElementById('voiceSummaryApplyBtn');
+  const voiceSummaryCancelBtn = document.getElementById('voiceSummaryCancelBtn');
+  const voiceSummaryBackBtn = document.getElementById('voiceSummaryBackBtn');
+  const voiceSummaryMarkAllBtn = document.getElementById('voiceSummaryMarkAllBtn');
+  const voiceSummaryUnmarkAllBtn = document.getElementById('voiceSummaryUnmarkAllBtn');
+
+  // Reassigned below when the browser actually supports speech recognition — kept as a
+  // no-op otherwise so the Ajustes toggle can always call it safely either way.
+  let updateVoiceSummaryBtnVisibility = () => {};
+
+  const VoiceSummaryRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (VoiceSummaryRecognitionCtor) {
+    let vsListening = false;
+    let vsFinalTranscript = '';
+    let vsItems = [];
+    const vsRecognition = new VoiceSummaryRecognitionCtor();
+    vsRecognition.lang = 'es-ES';
+    vsRecognition.continuous = true;
+    vsRecognition.interimResults = true;
+
+    updateVoiceSummaryBtnVisibility = () => {
+      voiceSummaryOpenBtn.hidden = !voiceSummaryEnabled();
+    };
+    updateVoiceSummaryBtnVisibility();
+
+    vsRecognition.addEventListener('result', (e) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) vsFinalTranscript += `${e.results[i][0].transcript} `;
+        else interim += e.results[i][0].transcript;
+      }
+      voiceSummaryTranscriptEl.value = (vsFinalTranscript + interim).trim();
+    });
+    voiceSummaryTranscriptEl.addEventListener('input', () => {
+      // The user edited the text by hand — treat it as the new base transcript so
+      // resuming the mic appends after their edit instead of overwriting it.
+      vsFinalTranscript = voiceSummaryTranscriptEl.value;
+    });
+    vsRecognition.addEventListener('end', () => {
+      vsListening = false;
+      voiceSummaryMicBtn.classList.remove('is-listening');
+      if (vsFinalTranscript.trim()) voiceSummaryDoneBtn.hidden = false;
+      voiceSummaryMicHint.textContent = vsFinalTranscript.trim() ? 'Toca para seguir grabando, o "Listo" para analizar.' : 'Toca para empezar a grabar';
+    });
+    vsRecognition.addEventListener('error', () => {
+      vsListening = false;
+      voiceSummaryMicBtn.classList.remove('is-listening');
+      voiceSummaryMicHint.textContent = 'No se ha podido acceder al micrófono.';
+    });
+
+    function openVoiceSummary() {
+      vsFinalTranscript = '';
+      vsItems = [];
+      voiceSummaryTranscriptEl.value = '';
+      voiceSummaryDoneBtn.hidden = true;
+      voiceSummaryApplyBtn.disabled = false;
+      voiceSummaryMicHint.textContent = 'Toca para empezar a grabar';
+      voiceSummaryRecordView.hidden = false;
+      voiceSummaryReviewView.hidden = true;
+      voiceSummaryOverlay.hidden = false;
+    }
+    function closeVoiceSummary() {
+      if (vsListening) vsRecognition.stop();
+      voiceSummaryOverlay.hidden = true;
+    }
+
+    voiceSummaryOpenBtn.addEventListener('click', openVoiceSummary);
+    voiceSummaryCloseBtn.addEventListener('click', closeVoiceSummary);
+
+    voiceSummaryMicBtn.addEventListener('click', () => {
+      if (vsListening) { vsRecognition.stop(); return; }
+      try {
+        vsRecognition.start();
+        vsListening = true;
+        voiceSummaryMicBtn.classList.add('is-listening');
+        voiceSummaryMicHint.textContent = 'Escuchando… toca de nuevo para pausar.';
+      } catch (e) {
+        // Already started, or mic permission denied.
+      }
+    });
+
+    voiceSummaryDoneBtn.addEventListener('click', () => {
+      if (vsListening) vsRecognition.stop();
+      const transcript = voiceSummaryTranscriptEl.value.trim();
+      vsFinalTranscript = transcript;
+      vsItems = parseVoiceSummary(transcript);
+      // Read-only lookup — never ensureEntry() here, since merely opening the review
+      // shouldn't materialize (and risk later persisting) an empty entry for today.
+      const todayEntry = getEntry(dateKey(currentDate)) || emptyEntry();
+      vsItems.forEach((item) => {
+        const existing = voiceSummaryExistingValue(todayEntry, item);
+        if (existing != null) {
+          item.existing = existing;
+          item.checked = false; // overwriting something already saved needs an explicit opt-in
+        }
+      });
+      voiceSummaryItemsList.innerHTML = vsItems.map((item, i) => voiceSummaryItemHtml(item, i)).join('');
+      voiceSummaryNothingHint.hidden = vsItems.length > 0;
+      voiceSummaryFullTranscript.textContent = transcript || '(sin texto reconocido)';
+      voiceSummaryRecordView.hidden = true;
+      voiceSummaryReviewView.hidden = false;
+    });
+
+    voiceSummaryItemsList.addEventListener('change', (e) => {
+      const checkInput = e.target.closest('[data-vs-check]');
+      if (checkInput) {
+        vsItems[parseInt(checkInput.dataset.vsCheck, 10)].checked = checkInput.checked;
+        return;
+      }
+      const valueInput = e.target.closest('[data-vs-value]');
+      if (valueInput) {
+        const item = vsItems[parseInt(valueInput.dataset.vsValue, 10)];
+        item.value = (item.kind === 'meal') ? valueInput.value : parseFloat(valueInput.value) || 0;
+      }
+    });
+
+    voiceSummaryApplyBtn.addEventListener('click', () => {
+      if (voiceSummaryApplyBtn.disabled) return; // guards against a double-tap re-running this and duplicating the reflection text
+      voiceSummaryApplyBtn.disabled = true;
+      const key = dateKey(currentDate);
+      const entry = ensureEntry(key);
+      const transcript = vsFinalTranscript.trim();
+      if (transcript) {
+        const current = reflectionInput.value;
+        const needsSpace = current && !/\s$/.test(current);
+        entry.reflection = `${current}${needsSpace ? ' ' : ''}${transcript}`;
+        reflectionInput.value = entry.reflection;
+      }
+      vsItems.filter((item) => item.checked).forEach((item) => applyVoiceSummaryItem(entry, item));
+      saveStore();
+      renderHoy();
+      voiceSummaryOverlay.hidden = true;
+      showSettingsToast('Resumen aplicado');
+    });
+
+    voiceSummaryCancelBtn.addEventListener('click', closeVoiceSummary);
+
+    voiceSummaryBackBtn.addEventListener('click', () => {
+      voiceSummaryReviewView.hidden = true;
+      voiceSummaryRecordView.hidden = false;
+      voiceSummaryDoneBtn.hidden = !voiceSummaryTranscriptEl.value.trim();
+      voiceSummaryMicHint.textContent = 'Toca para seguir grabando, o "Listo" para analizar.';
+    });
+
+    function setAllVoiceSummaryChecks(checked) {
+      vsItems.forEach((item) => { item.checked = checked; });
+      voiceSummaryItemsList.querySelectorAll('[data-vs-check]').forEach((input) => { input.checked = checked; });
+    }
+    voiceSummaryMarkAllBtn.addEventListener('click', () => setAllVoiceSummaryChecks(true));
+    voiceSummaryUnmarkAllBtn.addEventListener('click', () => setAllVoiceSummaryChecks(false));
   }
 
   function goalDueLabel(dueDate) {
@@ -7056,6 +7454,14 @@
     store.settings.wrappedDeltasEnabled = wrappedDeltasToggle.checked;
     saveStore();
     if (activeTab === 'stats') renderStats();
+  });
+
+  const voiceSummaryToggle = document.getElementById('voiceSummaryToggle');
+  voiceSummaryToggle.checked = voiceSummaryEnabled();
+  voiceSummaryToggle.addEventListener('change', () => {
+    store.settings.voiceSummaryEnabled = voiceSummaryToggle.checked;
+    saveStore();
+    updateVoiceSummaryBtnVisibility();
   });
 
   /* ---- Libros ---- */
